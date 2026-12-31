@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod fonts;
+mod i18n;
 mod playback;
 mod tts;
 mod worker;
@@ -25,12 +26,14 @@ fn recordings_dir() -> PathBuf {
     base.join("EchoDock").join("recordings")
 }
 
-/// 使用者設定（字型、字級、朗讀語音）
+/// 使用者設定（字型、字級、朗讀語音、EULA 同意狀態、語言偏好）
 #[derive(Default)]
 struct Settings {
     font_family: Option<String>,
     font_size: Option<f32>,
     voice_id: Option<String>,
+    eula_accepted: bool,
+    language: Option<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -61,6 +64,11 @@ fn load_settings_from(path: &std::path::Path) -> Settings {
             .get("voice_id")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        eula_accepted: v.get("eula_accepted").and_then(|x| x.as_bool()).unwrap_or(false),
+        language: v
+            .get("language")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
     }
 }
 
@@ -69,6 +77,8 @@ fn write_settings(
     font_family: Option<String>,
     font_size: f32,
     voice_id: Option<String>,
+    eula_accepted: bool,
+    language: Option<String>,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -77,6 +87,8 @@ fn write_settings(
         "font_family": font_family,
         "font_size": font_size,
         "voice_id": voice_id,
+        "eula_accepted": eula_accepted,
+        "language": language,
     });
     std::fs::write(path, value.to_string())
 }
@@ -162,6 +174,7 @@ enum Cmd {
 /// 音訊執行緒回傳的事件
 #[derive(Clone, Debug)]
 enum Evt {
+    /// 狀態訊息：若以 "i18n:" 開頭，視為翻譯鍵值
     Status(String),
     Partial(String),
     Commit {
@@ -232,6 +245,8 @@ struct App {
     player: playback::Player,
     /// 最近一次錄音檔路徑
     rec_path: Option<PathBuf>,
+    /// 是否已同意使用條款（未同意前顯示 EULA 對話框）
+    eula_accepted: bool,
 
     models_dir: PathBuf,
     scroll_bottom: bool,
@@ -398,21 +413,19 @@ impl App {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("models");
 
-        let languages = vec![
-            ("zh-Hant".to_string(), "繁體中文".to_string()),
-            ("zh-Hans".to_string(), "簡體中文".to_string()),
-            ("en".to_string(), "English".to_string()),
-        ];
+        let languages = i18n::available_languages();
+        let saved_lang = settings.language.unwrap_or_else(|| "zh-Hant".to_string());
+        i18n::set_language(&saved_lang);
 
         let mut app = Self {
             cmd_tx,
             evt_rx,
             worker: None,
-            lang: "zh-Hant".to_string(),
-            sent_lang: "zh-Hant".to_string(),
+            lang: saved_lang.clone(),
+            sent_lang: saved_lang,
             languages,
             is_recording: false,
-            status: "待機".to_string(),
+            status: i18n::t("toolbar.status_standby"),
             rec_started: None,
             captions: Vec::new(),
             words: Vec::new(),
@@ -429,6 +442,7 @@ impl App {
             playback_highlight: None,
             player: playback::Player::new(),
             rec_path: None,
+            eula_accepted: settings.eula_accepted,
             models_dir,
             scroll_bottom: false,
             scroll_offset: 0.0,
@@ -444,10 +458,20 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.eula_accepted {
+            self.show_eula(ctx);
+            return;
+        }
         // 排空所有 ASR 事件
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
-                Evt::Status(s) => self.status = s,
+                Evt::Status(s) => {
+                    if s.starts_with("i18n:") {
+                        self.status = i18n::t(&s[5..]);
+                    } else {
+                        self.status = s;
+                    }
+                }
                 Evt::Partial(s) => self.partial = s,
                 Evt::Commit { text, start, end, words } => {
                     self.captions.push(Caption { start, end, text });
@@ -468,20 +492,27 @@ impl eframe::App for App {
                 Evt::AudioSaved(path) => {
                     match self.player.load(&path) {
                         Ok(()) => {
-                            self.status = format!("錄音已存檔：{}", path.display());
+                            self.status = format!("{} {}", i18n::t("recording.saved_status"), path.display());
                         }
-                        Err(e) => self.status = format!("載入錄音失敗：{e}"),
+                        Err(e) => self.status = format!("{} {}", i18n::t("recording.load_failed"), e),
                     }
                     self.rec_path = Some(path);
                 }
                 Evt::Error(s) => {
-                    self.status = format!("錯誤：{s}");
+                    self.status = format!("{} {}", i18n::t("toolbar.status_error_prefix"), s);
                     self.is_recording = false;
                 }
             }
         }
         if let Some(e) = self.tts.take_error() {
-            self.status = format!("朗讀錯誤：{e}");
+            if e.starts_with("i18n:") {
+                let parts: Vec<&str> = e[5..].splitn(2, ' ').collect();
+                let key = parts[0];
+                let detail = parts.get(1).map(|s| format!(" {}", s)).unwrap_or_default();
+                self.status = format!("{}{}", i18n::t(key), detail);
+            } else {
+                self.status = format!("{} {}", i18n::t("tts_engine.speak_error"), e);
+            }
             self.reading = None;
             self.highlight = None;
         }
@@ -534,9 +565,9 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("EchoDock 會議記錄（本機端）");
+                ui.heading(i18n::t("app.title"));
                 ui.separator();
-                ui.label("語言：");
+                ui.label(i18n::t("toolbar.language"));
                 let lang_label = self
                     .languages
                     .iter()
@@ -552,39 +583,48 @@ impl eframe::App for App {
                     });
                 if self.lang != self.sent_lang {
                     self.sent_lang = self.lang.clone();
+                    i18n::set_language(&self.lang);
                     let _ = self.cmd_tx.send(Cmd::SetLang(self.lang.clone()));
                 }
                 ui.separator();
                 let btn = if self.is_recording {
-                    egui::Button::new("⏹ 停止錄音").fill(egui::Color32::from_rgb(200, 60, 60))
+                    egui::Button::new(i18n::t("toolbar.stop_recording")).fill(egui::Color32::from_rgb(200, 60, 60))
                 } else {
-                    egui::Button::new("▶ 開始錄音").fill(egui::Color32::from_rgb(60, 140, 60))
+                    egui::Button::new(i18n::t("toolbar.start_recording")).fill(egui::Color32::from_rgb(60, 140, 60))
                 };
                 if ui.add(btn).clicked() {
                     if self.is_recording {
                         let _ = self.cmd_tx.send(Cmd::Stop);
                         self.is_recording = false;
-                        self.status = "停止中...".to_string();
+                        self.status = i18n::t("toolbar.status_stopping");
                     } else {
                         self.partial.clear();
                         self.rec_started = Some(Instant::now());
                         let _ = self.cmd_tx.send(Cmd::Start);
                         self.is_recording = true;
-                        self.status = "聆聽中……".to_string();
+                        self.status = i18n::t("toolbar.status_listening");
                     }
                 }
                 ui.separator();
                 ui.label(&self.status);
+                ui.separator();
+                // 顯示字符/單字統計
+                let total_chars: usize = self.words.iter().map(|w| w.text.chars().count()).sum();
+                let total_words: usize = self.words.iter().filter(|w| !w.text.chars().all(|c| c.is_whitespace()) && w.text != "\n" && w.text != "\n\n").count();
+                ui.label(format!("{} {} 字 / {} {}", i18n::t("common.stats_chars"), total_chars, total_words, i18n::t("common.stats_words")));
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("逐字稿");
+            ui.heading(i18n::t("transcript.heading"));
             ui.horizontal_wrapped(|ui| {
-                if ui.button("💾 儲存逐字稿 (TXT / SRT / VTT)").clicked() {
+                if ui.button(i18n::t("transcript.save_button")).clicked() {
                     self.export_transcript();
                 }
-                if ui.button("🗑 清除逐字稿").clicked() {
+                if ui.button(i18n::t("transcript.import_button")).clicked() {
+                    self.import_transcript();
+                }
+                if ui.button(i18n::t("transcript.clear_button")).clicked() {
                     self.captions.clear();
                     self.words.clear();
                     self.partial.clear();
@@ -594,19 +634,19 @@ impl eframe::App for App {
                     });
                 }
                 ui.separator();
-                ui.label("字體：");
+                ui.label(i18n::t("transcript.font_label"));
                 let current_font = self
                     .font_choice
                     .and_then(|i| self.font_entries.get(i))
                     .map(|f| f.family.clone())
-                    .unwrap_or_else(|| "預設".to_string());
+                    .unwrap_or_else(|| i18n::t("transcript.font_default"));
                 let mut choice = self.font_choice;
                 egui::ComboBox::from_id_salt("font")
                     .selected_text(current_font)
-                    .width(220.0)
+                    .width(150.0)
                     .height(360.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut choice, None, "預設");
+                        ui.selectable_value(&mut choice, None, i18n::t("transcript.font_default"));
                         for (i, f) in self.font_entries.iter().enumerate() {
                             ui.selectable_value(&mut choice, Some(i), &f.family);
                         }
@@ -617,20 +657,20 @@ impl eframe::App for App {
                     self.save_settings();
                 }
                 ui.separator();
-                ui.label("字級：");
+                ui.label(i18n::t("transcript.font_size_label"));
                 let old_size = self.font_size;
-                if ui.button("A-").clicked() {
+                if ui.button(i18n::t("transcript.font_size_decrease")).clicked() {
                     self.font_size = (self.font_size - 2.0).max(10.0);
                 }
                 ui.label(format!("{:.0}", self.font_size));
-                if ui.button("A+").clicked() {
+                if ui.button(i18n::t("transcript.font_size_increase")).clicked() {
                     self.font_size = (self.font_size + 2.0).min(48.0);
                 }
                 if self.font_size != old_size {
                     self.save_settings();
                 }
                 ui.separator();
-                if ui.button("簡→繁").clicked() {
+                if ui.button(i18n::t("transcript.simplified_to_traditional")).clicked() {
                     for c in &mut self.captions {
                         c.text = fonts::convert_chinese(&c.text, true);
                     }
@@ -643,7 +683,7 @@ impl eframe::App for App {
                         d.insert_temp(egui::Id::new("last_selection_range"), (0usize, 0usize));
                     });
                 }
-                if ui.button("繁→簡").clicked() {
+                if ui.button(i18n::t("transcript.traditional_to_simplified")).clicked() {
                     for c in &mut self.captions {
                         c.text = fonts::convert_chinese(&c.text, false);
                     }
@@ -658,20 +698,20 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("朗讀：");
+                ui.label(i18n::t("tts.heading"));
                 let sel_now = ui
                     .data(|d| d.get_temp::<String>(egui::Id::new("last_selection")))
                     .filter(|s| !s.is_empty());
                 let has_text = !self.captions.is_empty();
                 if self.tts.is_speaking() {
-                    if ui.button("⏹ 停止朗讀").clicked() {
+                    if ui.button(i18n::t("tts.stop_button")).clicked() {
                         self.tts.stop();
                         self.reading = None;
                         self.highlight = None;
                     }
                 } else {
                     if ui
-                        .add_enabled(sel_now.is_some(), egui::Button::new("🔊 朗讀選取"))
+                        .add_enabled(sel_now.is_some(), egui::Button::new(i18n::t("tts.speak_selection")))
                         .clicked()
                     {
                         if let Some(s) = sel_now {
@@ -681,7 +721,7 @@ impl eframe::App for App {
                         }
                     }
                     if ui
-                        .add_enabled(has_text, egui::Button::new("🔊 朗讀全文"))
+                        .add_enabled(has_text, egui::Button::new(i18n::t("tts.speak_all")))
                         .clicked()
                     {
                         let text = self.transcript_text();
@@ -706,14 +746,14 @@ impl eframe::App for App {
                     .as_ref()
                     .and_then(|id| self.voices.iter().find(|v| &v.id == id))
                     .map(|v| v.name.clone())
-                    .unwrap_or_else(|| "系統預設".to_string());
+                    .unwrap_or_else(|| i18n::t("tts.voice_default"));
                 let mut voice_choice = self.voice_choice.clone();
                 egui::ComboBox::from_id_salt("tts_voice")
                     .selected_text(voice_name)
                     .width(260.0)
                     .height(360.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut voice_choice, None, "系統預設");
+                        ui.selectable_value(&mut voice_choice, None, i18n::t("tts.voice_default"));
                         for v in &self.voices {
                             ui.selectable_value(&mut voice_choice, Some(v.id.clone()), &v.name);
                         }
@@ -724,29 +764,29 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(has_text, egui::Button::new("🎙 匯出配音 WAV"))
+                    .add_enabled(has_text, egui::Button::new(i18n::t("tts.export_voiceover")))
                     .clicked()
                 {
                     self.export_voiceover();
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("回放：");
+                ui.label(i18n::t("playback.heading"));
                 let loaded = self.player.is_loaded();
                 if self.player.is_playing() {
-                    if ui.button("⏸ 暫停").clicked() {
+                    if ui.button(i18n::t("playback.pause_button")).clicked() {
                         self.player.pause();
                     }
-                } else if ui.add_enabled(loaded, egui::Button::new("▶ 播放")).clicked() {
+                } else if ui.add_enabled(loaded, egui::Button::new(i18n::t("playback.play_button"))).clicked() {
                     let mut start = self.player.position_secs();
                     if start >= self.player.duration_secs() - 0.05 {
                         start = 0.0;
                     }
                     if let Err(e) = self.player.play_from(start) {
-                        self.status = format!("播放失敗：{e}");
+                        self.status = format!("{} {}", i18n::t("playback.play_failed"), e);
                     }
                 }
-                if ui.add_enabled(loaded, egui::Button::new("⏹ 停止")).clicked() {
+                if ui.add_enabled(loaded, egui::Button::new(i18n::t("playback.stop_button"))).clicked() {
                     self.player.stop();
                     self.playback_highlight = None;
                     if self.reading.is_none() {
@@ -760,7 +800,8 @@ impl eframe::App for App {
                 ));
                 if let Some(p) = &self.rec_path {
                     ui.label(format!(
-                        "錄音：{}",
+                        "{} {}",
+                        i18n::t("playback.recording_label"),
                         p.file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default()
@@ -895,7 +936,7 @@ impl eframe::App for App {
                         ui.data_mut(|d| d.insert_temp(range_id, (0usize, 0usize)));
                     }
                     out.response.context_menu(|ui| {
-                        if ui.button("📋 複製選取文字").clicked() {
+                        if ui.button(i18n::t("common.copy")).clicked() {
                             let to_copy = selected.clone().or_else(|| {
                                 ui.data(|d| d.get_temp::<String>(egui::Id::new("last_selection")))
                             });
@@ -904,11 +945,11 @@ impl eframe::App for App {
                             }
                             ui.close_menu();
                         }
-                        if ui.button("📋 複製全部逐字稿").clicked() {
+                        if ui.button(i18n::t("common.copy_all")).clicked() {
                             ui.ctx().copy_text(transcript_text.clone());
                             ui.close_menu();
                         }
-                        if ui.button("🔊 朗讀選取文字").clicked() {
+                        if ui.button(i18n::t("common.speak_selection")).clicked() {
                             let to_read = selected.clone().or_else(|| {
                                 ui.data(|d| d.get_temp::<String>(egui::Id::new("last_selection")))
                             });
@@ -933,7 +974,7 @@ impl eframe::App for App {
                 self.playback_highlight = None;
                 if self.player.is_playing() {
                     if let Err(e) = self.player.play_from(t) {
-                        self.status = format!("播放失敗：{e}");
+                        self.status = format!("{} {}", i18n::t("playback.play_failed"), e);
                     }
                 } else {
                     self.player.seek(t);
@@ -996,7 +1037,7 @@ impl eframe::App for App {
             }
 
             ui.separator();
-            ui.heading("即時（未定案）");
+            ui.heading(i18n::t("transcript.live_label"));
             ui.label(egui::RichText::new(&self.partial).font(tfont.clone()));
         });
 
@@ -1033,8 +1074,8 @@ impl App {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("WAV 音訊 (*.wav)", &["wav"])
-            .set_file_name("EchoDock-配音.wav")
+            .add_filter(i18n::t("tts.export_voiceover_filter"), &["wav"])
+            .set_file_name(i18n::t("tts.export_voiceover_title"))
             .save_file()
         else {
             return;
@@ -1044,10 +1085,10 @@ impl App {
         } else {
             path
         };
-        self.status = "正在產生配音音檔…".to_string();
+        self.status = i18n::t("tts.generating_voiceover");
         match tts::export_wav(&text, self.voice_choice.as_deref(), &path) {
-            Ok(()) => self.status = format!("配音音檔已匯出：{}", path.display()),
-            Err(e) => self.status = format!("匯出配音失敗：{e}"),
+            Ok(()) => self.status = format!("{} {}", i18n::t("tts.voiceover_exported"), path.display()),
+            Err(e) => self.status = format!("{} {}", i18n::t("tts.voiceover_export_failed"), e),
         }
     }
 
@@ -1061,9 +1102,43 @@ impl App {
             font_family,
             self.font_size,
             self.voice_choice.clone(),
+            self.eula_accepted,
+            Some(self.lang.clone()),
         ) {
-            eprintln!("儲存設定失敗：{e}");
+            eprintln!("{} {}", i18n::t("settings.save_failed"), e);
         }
+    }
+
+    fn accept_eula(&mut self) {
+        self.eula_accepted = true;
+        self.save_settings();
+    }
+
+    /// 首次啟動的 EULA 對話框：未同意前顯示條款，點「我同意」才進入主畫面
+    fn show_eula(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading(i18n::t("eula.title"));
+            ui.separator();
+            let eula = include_str!("EULA.md");
+            egui::ScrollArea::vertical()
+                .show(ui, |ui| {
+                    for line in eula.lines() {
+                        ui.label(line);
+                        ui.add_space(4.0);
+                    }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(i18n::t("eula.disagree_button")).clicked() {
+                    std::process::exit(0);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(i18n::t("eula.agree_button")).clicked() {
+                        self.accept_eula();
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -1073,9 +1148,9 @@ impl App {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("逐字稿文字 (*.txt)", &["txt"])
-            .add_filter("字幕 SRT (*.srt)", &["srt"])
-            .add_filter("字幕 WebVTT (*.vtt)", &["vtt"])
+            .add_filter(i18n::t("transcript.export_txt"), &["txt"])
+            .add_filter(i18n::t("transcript.export_srt"), &["srt"])
+            .add_filter(i18n::t("transcript.export_vtt"), &["vtt"])
             .save_file()
         else {
             return;
@@ -1091,8 +1166,45 @@ impl App {
             _ => build_txt(&self.lang, &self.captions),
         };
         if let Err(e) = std::fs::write(&path, content) {
-            eprintln!("匯出失敗：{e}");
+            eprintln!("{} {}", i18n::t("common.export"), e);
         }
+    }
+
+    fn import_transcript(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(i18n::t("transcript.import_txt"), &["txt"])
+            .add_filter(i18n::t("transcript.import_srt"), &["srt"])
+            .add_filter(i18n::t("transcript.import_vtt"), &["vtt"])
+            .pick_file()
+        else {
+            return;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("{} {}", i18n::t("common.import"), e);
+                return;
+            }
+        };
+        let (captions, words, lang) = match ext.as_str() {
+            "srt" => parse_srt(&content),
+            "vtt" => parse_vtt(&content),
+            _ => parse_txt(&content),
+        };
+        self.captions = captions;
+        self.words = words;
+        if let Some(l) = lang {
+            self.lang = l;
+            self.sent_lang = self.lang.clone();
+            i18n::set_language(&self.lang);
+        }
+        self.scroll_bottom = true;
+        self.status = i18n::t("common.imported");
     }
 
     fn subtitle_cues(&self) -> Vec<Cue> {
@@ -1107,6 +1219,22 @@ impl App {
                 .collect()
         } else {
             build_cues(&self.words)
+        }
+    }
+
+    /// 靜態版本：用於命令列工具
+    fn build_cues_static(captions: &[Caption], words: &[tinyasr::Word]) -> Vec<Cue> {
+        if words.is_empty() {
+            captions
+                .iter()
+                .map(|c| Cue {
+                    start: c.start,
+                    end: c.end,
+                    text: c.text.clone(),
+                })
+                .collect()
+        } else {
+            build_cues(words)
         }
     }
 }
@@ -1230,8 +1358,8 @@ fn format_timestamp(secs: f32, sep: char) -> String {
 
 fn build_txt(lang: &str, captions: &[Caption]) -> String {
     let mut text = String::new();
-    text.push_str("# EchoDock 會議逐字稿\n");
-    text.push_str(&format!("語言：{}\n\n", lang));
+    text.push_str(&format!("{} {}\n", i18n::t("transcript.export_title_prefix"), i18n::t("app.window_title")));
+    text.push_str(&format!("{} {}\n\n", i18n::t("transcript.export_lang_label"), lang));
     for c in captions {
         text.push_str(&format!("{}\n", c.text));
     }
@@ -1265,6 +1393,149 @@ fn build_vtt(cues: &[Cue]) -> String {
     out
 }
 
+/// 解析 SRT 字幕格式
+fn parse_srt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>) {
+    let mut captions = Vec::new();
+    let mut words = Vec::new();
+    let mut lang = None;
+    
+    for block in content.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        if lines.len() < 3 {
+            continue;
+        }
+        // 檢查是否為標題行
+        if lines[0].starts_with("# EchoDock") {
+            continue;
+        }
+        if lines[0].starts_with("語言：") || lines[0].starts_with("Language:") {
+            lang = Some(lines[0].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+            continue;
+        }
+        
+        // 解析時間碼行
+        if let Some(time_line) = lines.get(1) {
+            if let Some((start_str, end_str)) = time_line.split_once(" --> ") {
+                let start = parse_timestamp(start_str.trim());
+                let end = parse_timestamp(end_str.trim());
+                let text = lines[2..].join("\n");
+                if !text.trim().is_empty() {
+                    captions.push(Caption { start, end, text: text.clone() });
+                    // 簡單的單字分割
+                    for (i, word_text) in text.split_whitespace().enumerate() {
+                        let w_start = start + (end - start) * i as f32 / text.split_whitespace().count().max(1) as f32;
+                        let w_end = start + (end - start) * (i + 1) as f32 / text.split_whitespace().count().max(1) as f32;
+                        words.push(tinyasr::Word {
+                            text: word_text.to_string(),
+                            start: w_start,
+                            end: w_end,
+                            join: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (captions, words, lang)
+}
+
+/// 解析 VTT 字幕格式
+fn parse_vtt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>) {
+    let mut captions = Vec::new();
+    let mut words = Vec::new();
+    let mut lang = None;
+    
+    for block in content.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        if lines.is_empty() || lines[0] == "WEBVTT" {
+            continue;
+        }
+        if lines[0].starts_with("# EchoDock") {
+            continue;
+        }
+        if lines[0].starts_with("語言：") || lines[0].starts_with("Language:") {
+            lang = Some(lines[0].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+            continue;
+        }
+        
+        if let Some(time_line) = lines.get(0) {
+            if let Some((start_str, end_str)) = time_line.split_once(" --> ") {
+                let start = parse_timestamp(start_str.trim());
+                let end = parse_timestamp(end_str.trim());
+                let text = lines[1..].join("\n");
+                if !text.trim().is_empty() {
+                    captions.push(Caption { start, end, text: text.clone() });
+                    for (i, word_text) in text.split_whitespace().enumerate() {
+                        let w_start = start + (end - start) * i as f32 / text.split_whitespace().count().max(1) as f32;
+                        let w_end = start + (end - start) * (i + 1) as f32 / text.split_whitespace().count().max(1) as f32;
+                        words.push(tinyasr::Word {
+                            text: word_text.to_string(),
+                            start: w_start,
+                            end: w_end,
+                            join: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (captions, words, lang)
+}
+
+/// 解析純文字格式
+fn parse_txt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>) {
+    let mut captions = Vec::new();
+    let mut words = Vec::new();
+    let mut lang = None;
+    let mut current_time = 0.0f32;
+    
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("# EchoDock") {
+            continue;
+        }
+        if line.starts_with("語言：") || line.starts_with("Language:") {
+            lang = Some(line.split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+            continue;
+        }
+        if !line.is_empty() {
+            let start = current_time;
+            let end = current_time + 5.0; // 預估每行 5 秒
+            captions.push(Caption { start, end, text: line.to_string() });
+            for (i, word_text) in line.split_whitespace().enumerate() {
+                let w_start = start + (end - start) * i as f32 / line.split_whitespace().count().max(1) as f32;
+                let w_end = start + (end - start) * (i + 1) as f32 / line.split_whitespace().count().max(1) as f32;
+                words.push(tinyasr::Word {
+                    text: word_text.to_string(),
+                    start: w_start,
+                    end: w_end,
+                    join: false,
+                });
+            }
+            current_time = end;
+        }
+    }
+    (captions, words, lang)
+}
+
+/// 解析時間戳記 (支援 SRT: 00:00:00,000 和 VTT: 00:00:00.000)
+fn parse_timestamp(ts: &str) -> f32 {
+    let ts = ts.replace(',', ".");
+    let parts: Vec<&str> = ts.split(':').collect();
+    if parts.len() != 3 {
+        return 0.0;
+    }
+    let h: f32 = parts[0].parse().unwrap_or(0.0);
+    let m: f32 = parts[1].parse().unwrap_or(0.0);
+    let sec_parts: Vec<&str> = parts[2].split('.').collect();
+    let s: f32 = sec_parts[0].parse().unwrap_or(0.0);
+    let ms: f32 = sec_parts.get(1).map(|p| p.parse().unwrap_or(0)).unwrap_or(0) as f32;
+    h * 3600.0 + m * 60.0 + s + ms / 1000.0
+}
+
 /// 從內嵌的 PNG 產生視窗圖示
 fn load_window_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../../assets/EchoDock.png");
@@ -1278,9 +1549,10 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    let title = i18n::t("app.window_title");
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1000.0, 700.0])
-        .with_title("EchoDock 會議記錄");
+        .with_title(&title);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -1289,7 +1561,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "EchoDock 會議記錄",
+        &title,
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
@@ -1387,15 +1659,19 @@ mod tests {
             Some("Microsoft YaHei".to_string()),
             26.0,
             Some("voice-abc".to_string()),
+            true,
         )
         .unwrap();
         let s = load_settings_from(&path);
         assert_eq!(s.font_family.as_deref(), Some("Microsoft YaHei"));
         assert_eq!(s.font_size, Some(26.0));
         assert_eq!(s.voice_id.as_deref(), Some("voice-abc"));
+        assert!(s.eula_accepted);
         // 不存在的設定檔要回傳預設值
         let missing = load_settings_from(&dir.join("missing.json"));
-        assert!(missing.font_family.is_none() && missing.font_size.is_none());
+        assert!(missing.font_family.is_none()
+            && missing.font_size.is_none()
+            && !missing.eula_accepted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

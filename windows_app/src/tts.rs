@@ -262,7 +262,7 @@ impl Drop for Tts {
 }
 
 fn record_error(error: &Arc<Mutex<Option<String>>>, msg: String) {
-    eprintln!("朗讀錯誤：{msg}");
+    eprintln!("TTS error: {msg}");
     *error.lock().unwrap() = Some(msg);
 }
 
@@ -282,14 +282,14 @@ fn worker(
     let _com = match ComInit::new() {
         Ok(c) => c,
         Err(e) => {
-            record_error(&error, e);
+            record_error(&error, format!("i18n:tts_engine.com_init_failed {e}"));
             return;
         }
     };
     let voice = match create_voice() {
         Ok(v) => v,
         Err(e) => {
-            record_error(&error, e);
+            record_error(&error, format!("i18n:tts_engine.create_voice_failed {e}"));
             return;
         }
     };
@@ -311,14 +311,14 @@ fn worker(
             TtsCmd::Speak { text, voice_id } => {
                 if let Some(id) = voice_id.as_deref() {
                     if let Err(e) = set_voice(&voice, id) {
-                        record_error(&error, e);
+                        record_error(&error, format!("i18n:tts_engine.set_voice_failed {e}"));
                         continue;
                     }
                 }
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
                 if let Err(e) = unsafe { voice.Speak(PCWSTR(wide.as_ptr()), flags, None) } {
-                    record_error(&error, format!("朗讀失敗：{e}"));
+                    record_error(&error, format!("i18n:tts_engine.speak_failed_msg {e}"));
                     continue;
                 }
                 speaking.store(true, Ordering::Relaxed);

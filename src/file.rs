@@ -263,6 +263,8 @@ impl Transcription<'_> {
     fn next_here(&mut self) -> Option<Vec<Word>> {
         let n = self.total_frames();
         let tail_pad = (SR / FR) as usize;
+        eprintln!("[TRANS DEBUG] next_here: open0={}, base_frame={}, total_frames={}, audio_eof={}, ctx={}", 
+            self.open0, self.base_frame, n, self.audio_eof, self.ctx);
         // when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the
         // head has just read: one encoder pass, not two. That audio ends 0.24 s into the pause, with no silence added
         // (the head needs it so: with 0.8 s more silence heard, its P falls from ~0.95 to ~0.4); the words come out
@@ -271,6 +273,8 @@ impl Transcription<'_> {
         let share = self.m.asr.has_head();
         loop {
             let Some(first) = self.speech_from(self.open0) else {
+                eprintln!("[TRANS DEBUG] no speech_from open0={}, n={}, audio_eof={}, ctx={}", 
+                    self.open0, n, self.audio_eof, self.ctx);
                 if !self.audio_eof && self.ctx == 0 {
                     // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
                     self.open0 = n;
@@ -279,6 +283,7 @@ impl Transcription<'_> {
                 }
                 return None;
             };
+            eprintln!("[TRANS DEBUG] speech_from found first={} (open0={})", first, self.open0);
             // the piece: up to 3 s of silence, at most CAP of audio from its first speech
             let cap_end = first + (CAP / FR) as usize;
             // its flags, the 0.24 s looked into after it, and some for the words' times (see `out`)
@@ -321,16 +326,21 @@ impl Transcription<'_> {
                 }
             }
             let end = eou || quiet >= LONG; // the sentence is over: a dot if the model wrote none
+            let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
+            let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
+            let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+            eprintln!("[TRANS DEBUG] while loop done: b={}, n={}, cap_end={}, quiet={}, eou={}, end={}, audio_eof={}, full={}, last={}", 
+                b, n, cap_end, quiet, eou, end, self.audio_eof, full, last);
             if !self.audio_eof {
                 // Before EOF, wait until the piece reaches a boundary (EOU, 3 s silence, or 20 s cap)
                 // plus 1 s of VAD lookahead for `spans`.
                 if (!end && b < cap_end) || b + tail_pad > n {
+                    eprintln!("[TRANS DEBUG] EARLY RETURN: not audio_eof, end={}, b={}, cap_end={}, b+tail_pad={}, n={}", 
+                        end, b, cap_end, b + tail_pad, n);
                     return None;
                 }
             }
-            let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
-            let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
-            let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+            eprintln!("[TRANS DEBUG] decoding: a={}, b={}, full={}, last={}", a, b, full, last);
             let cg = self.ctx_graph.as_ref();
             let (tk, map) = match pre {
                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
@@ -344,13 +354,16 @@ impl Transcription<'_> {
             } else {
                 tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect()
             };
+            eprintln!("[TRANS DEBUG] decoded: tk_len={}, map_len={}, map_empty={}", tk.len(), map.len(), map.is_empty());
             // the left context's own words are dropped
             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
             let mut ws: Vec<W> = words(&self.m.asr.pieces, &tk, 0.0).into_iter().filter(|w| w.t >= o0).collect();
+            eprintln!("[TRANS DEBUG] ws after filter: len={}, o0={:.2}", ws.len(), o0);
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }
             let (keep, next, ctx) = if !full || ws.len() < 2 {
+                eprintln!("[TRANS DEBUG] branch: !full || ws.len()<2 (full={}, ws.len={})", full, ws.len());
                 // a sentence end or the end of the audio
                 if end {
                     if let Some(last) = ws.last_mut() {
@@ -359,6 +372,7 @@ impl Transcription<'_> {
                         }
                     }
                 } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
+                    eprintln!("[TRANS DEBUG] branch: last && open_end");
                     // the audio ends inside the sentence, with no mark or a plain full stop: the end-of-turn head (as
                     // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                     // finished, "..." if not
@@ -371,14 +385,18 @@ impl Transcription<'_> {
                 }
                 (ws.len(), b, 0)
             } else if let Some(j) = (0..ws.len() - 1).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
+                eprintln!("[TRANS DEBUG] branch: sentence end at j={}", j);
                 (j + 1, cut(&ws, j), (SR / FR) as usize)
             } else {
+                eprintln!("[TRANS DEBUG] branch: longest_pause fallback");
                 let j = longest_pause(&ws).unwrap_or(ws.len() - 2);
                 (j + 1, cut(&ws, j), (4 * SR / FR) as usize)
             };
             let next = next.max(self.open0 + 1);
             ws.truncate(keep);
+            eprintln!("[TRANS DEBUG] keep={}, next={}, ws.len after truncate={}", keep, next, ws.len());
             if ws.is_empty() {
+                eprintln!("[TRANS DEBUG] ws empty, continuing loop: open0={}->{}", self.open0, next);
                 self.open0 = next;
                 self.ctx = ctx;
                 self.eou_tried_to = 0;
@@ -390,6 +408,8 @@ impl Transcription<'_> {
                 ws[0].w = cap(&ws[0].w);
             }
             let out = self.out(&balance_quotes(ws));
+            eprintln!("[TRANS DEBUG] OUTPUT: {} words, open0={}->{}, ctx={}->{}, ended={}", 
+                out.len(), self.open0, next, self.ctx, ctx, ended);
             self.open0 = next;
             self.ctx = ctx;
             self.eou_tried_to = 0;

@@ -12,6 +12,66 @@ use crate::{Cmd, Evt};
 
 const CHUNK_MS: usize = 320; // 每 320 ms 推送一次音訊
 
+/// 領域熱詞：提升專業術語、模型名稱、人名等的辨識率
+pub fn domain_hotwords() -> Vec<&'static str> {
+    vec![
+        // AI/大模型相關
+        "大语言模型", "大模型", "语言模型", "基础模型", "旗舰模型", "开源模型", "闭源模型",
+        "预训练", "微调", "蒸馏", "强化学习", "RLHF", "RLAIF", "DPO", "PPO",
+        "上下文窗口", "上下文长度", "长文本", "长上下文", "万字", "十万字", "百万字",
+        "Transformer", "Attention", "Self-Attention", "多头注意力", "MoE", "专家混合",
+        "推理", "推理能力", "复杂推理", "多步推理", "Chain of Thought", "思维链",
+        "Agent", "智能体", "工具调用", "Function Calling", "插件",
+        "评测", "基准测试", "榜单", "Leaderboard", "MMLU", "GPQA", "HumanEval",
+        
+        // 模型名稱
+        "DeepSeek", "DeepSeek-R1", "DeepSeek-V2", "DeepSeek-V3", "DeepSeek-Coder",
+        "GLM", "GLM-4", "GLM-3", "Zhipu", "智谱",
+        "Kimi", "Moonshot", "月之暗面", "Kimi-K2", "Kimi-K1.5",
+        "Qwen", "通义千问", "Qwen2", "Qwen2.5", "Qwen1.5",
+        "Llama", "Llama-2", "Llama-3", "Llama-3.1", "Llama-3.2",
+        "GPT", "GPT-4", "GPT-4o", "GPT-4 Turbo", "GPT-3.5",
+        "Claude", "Claude-3", "Claude-3.5", "Claude-4", "Anthropic",
+        "Gemini", "Gemini-1.5", "Gemini-2", "Google DeepMind",
+        "Mistral", "Mixtral", "Mistral-7B", "Mistral-Large",
+        "Yi", "零一万物", "Yi-34B", "Yi-6B",
+        "Baichuan", "百川", "Baichuan-2", "Baichuan-3",
+        "InternLM", "书生浦语", "浦语",
+        "Xverse", "元象", "XVERSE",
+        "SkyWork", "天工", "昆仑万维",
+        "ChatGLM", "Minimax", "MiniMax", "Abab",
+        "SenseNova", "商汤", "日日新",
+        "PanGu", "盘古", "华为",
+        "Ernie", "文心一言", "百度",
+        "SparkDesk", "星火", "讯飞", "科大讯飞",
+        "Ollama", "vLLM", "TGIF", "SGLang",
+        
+        // 公司/機構
+        "OpenAI", "Anthropic", "Google", "Meta", "Microsoft", "Amazon", "NVIDIA",
+        "阿里巴巴", "腾讯", "字节跳动", "百度", "华为", "商汤", "科大讯飞", "智谱", "月之暗面",
+        "零一万物", "百川智能", "面壁智能", "MiniMax", "阶跃星辰", "暗月",
+        
+        // 技術術語
+        "算力", "GPU", "H100", "H800", "A100", "A800", "显存", "显存带宽",
+        "张量并行", "流水线并行", "数据并行", "专家并行", "序列并行",
+        "FlashAttention", "PagedAttention", "KV Cache", "KV缓存",
+        "量化", "INT4", "INT8", "FP8", "BF16", "FP16", "FP32",
+        "LoRA", "QLoRA", "Adapter", "Prefix Tuning", "Prompt Tuning",
+        "RAG", "检索增强生成", "向量数据库", "Embedding", "向量化",
+        "多模态", "视觉语言模型", "VLM", "CLIP", "SigLIP",
+        "语音识别", "ASR", "TTS", "语音合成", "声纹识别",
+        
+        // 評測指標
+        "准确率", "召回率", "F1", "Bleu", "Rouge", "Perplexity", "困惑度",
+        "吞吐量", "延迟", "首包延迟", "TPS", "并发",
+        
+        // 常見人名/專有名詞
+        "Sam Altman", "Ilya Sutskever", "Andrej Karpathy", "Yann LeCun",
+        "Geoffrey Hinton", "Yoshua Bengio", "Demis Hassabis",
+        "梁文锋", "杨植麟", "张鹏", "李开复", "周伯文", "王小川",
+    ]
+}
+
 fn gz_decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut dec = flate2::read::GzDecoder::new(data);
@@ -127,7 +187,7 @@ where
 
 /// 依 Word.join 規則拼接單字：join=false 的單字前加空格（英文），join=true 不加（中文），
 /// 換行 token 保留為換行。
-fn join_words(words: &[tinyasr::Word]) -> String {
+pub fn join_words(words: &[tinyasr::Word]) -> String {
     let mut out = String::new();
     for w in words {
         if w.text == "\n" || w.text == "\n\n" {
@@ -145,7 +205,7 @@ fn join_words(words: &[tinyasr::Word]) -> String {
 }
 
 /// 取出一組單字的起訖時間（忽略換行 token）
-fn time_range(words: &[tinyasr::Word]) -> (f32, f32) {
+pub fn time_range(words: &[tinyasr::Word]) -> (f32, f32) {
     let mut start = f32::INFINITY;
     let mut end = 0.0f32;
     for w in words {
@@ -207,11 +267,18 @@ fn run_session(
     evt_tx: &mpsc::Sender<Evt>,
 ) -> Result<(), String> {
     let mut opt = Options::default();
-    opt.beam = DEFAULT_BEAM;
+    // 增加 beam 寬度以提升長文本辨識準確率（預設 4，調大到 8）
+    opt.beam = 8;
     opt.low_cpu = false;
+    // 解碼實時因子：略微放寬，給全文重編碼更多時間
+    opt.decode_rtf = 0.15;
 
     let mut session = Session::new(models, lang, opt)
         .map_err(|e| format!("建立 Session 失敗：{e}"))?;
+
+    // 設定領域熱詞，提升專業術語、模型名稱等的辨識率
+    let hotwords = domain_hotwords();
+    session.set_context_phrases(&hotwords, 2.0);
 
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>();
 
@@ -314,7 +381,7 @@ pub(crate) fn start_worker(
     models_dir: PathBuf,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let _ = evt_tx.send(Evt::Status("載入模型中…".to_string()));
+        let _ = evt_tx.send(Evt::Status("i18n:toolbar.status_loading_model".to_string()));
 
         let mut current_lang = "zh".to_string();
         // 依語言快取目前載入的模型，切換語言時才重新載入
@@ -326,7 +393,7 @@ pub(crate) fn start_worker(
             }
         };
         if loaded.is_some() {
-            let _ = evt_tx.send(Evt::Status("待機".to_string()));
+            let _ = evt_tx.send(Evt::Status("i18n:toolbar.status_standby".to_string()));
         }
 
         loop {
@@ -334,7 +401,7 @@ pub(crate) fn start_worker(
                 Ok(Cmd::Start) => {
                     let lang = current_lang.clone();
                     if loaded.as_ref().map(|(l, _)| l != &lang).unwrap_or(true) {
-                        let _ = evt_tx.send(Evt::Status("載入模型中…".to_string()));
+                        let _ = evt_tx.send(Evt::Status("i18n:toolbar.status_loading_model".to_string()));
                         match load_models(&models_dir, model_file_for(&lang)) {
                             Ok(m) => loaded = Some((lang.clone(), m)),
                             Err(e) => {
@@ -344,10 +411,10 @@ pub(crate) fn start_worker(
                         }
                     }
                     let Some((_, models)) = loaded.as_ref() else { continue };
-                    let _ = evt_tx.send(Evt::Status("聆聽中……".to_string()));
+                    let _ = evt_tx.send(Evt::Status("i18n:toolbar.status_listening".to_string()));
                     match run_session(models, &lang, &cmd_rx, &evt_tx) {
                         Ok(()) => {
-                            let _ = evt_tx.send(Evt::Status("已停止".to_string()));
+                            let _ = evt_tx.send(Evt::Status("i18n:toolbar.status_stopped".to_string()));
                         }
                         Err(e) => {
                             let _ = evt_tx.send(Evt::Error(e));
@@ -359,7 +426,7 @@ pub(crate) fn start_worker(
                 }
                 Ok(Cmd::Stop) => {
                     // 沒在錄音時收到 Stop：回應 UI，避免卡在「停止中...」
-                    let _ = evt_tx.send(Evt::Status("待機".to_string()));
+                    let _ = evt_tx.send(Evt::Status("i18n:toolbar.status_standby".to_string()));
                 }
                 Ok(Cmd::Quit) => break,
                 Err(_) => break,
