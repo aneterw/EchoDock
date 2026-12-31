@@ -238,6 +238,22 @@ fn run_session(
 
     stream.play().map_err(|e| format!("啟動音訊串流失敗：{e}"))?;
 
+    // 同步存一份 16 kHz 單聲道 WAV，供逐字稿回放對齊使用
+    let rec_path = crate::recordings_dir().join(format!(
+        "rec-{}.wav",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    let mut rec_writer = match crate::playback::WavWriter::create(&rec_path) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("錄音存檔停用：{e}");
+            None
+        }
+    };
+
     let frames_per_chunk = (SAMPLE_RATE as usize * CHUNK_MS) / 1000;
     let mut resampler = Resampler::new(sample_rate);
 
@@ -268,12 +284,24 @@ fn run_session(
             pending = rest.to_vec();
 
             emit_events(session.push(&push), evt_tx);
+            if let Some(w) = rec_writer.as_mut() {
+                let _ = w.write_samples(&push);
+            }
         }
     }
 
     // 結束會議：取剩餘事件（最後的 Commit，以及 tinypar 的 Replace）
     let _ = evt_tx.send(Evt::Partial(String::new()));
     emit_events(session.finish(), evt_tx);
+
+    if let Some(w) = rec_writer {
+        match w.finish() {
+            Ok(()) => {
+                let _ = evt_tx.send(Evt::AudioSaved(rec_path));
+            }
+            Err(e) => eprintln!("完成錄音檔失敗：{e}"),
+        }
+    }
 
     drop(stream);
     Ok(())

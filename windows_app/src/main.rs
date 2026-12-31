@@ -11,9 +11,75 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod fonts;
+mod playback;
+mod tts;
 mod worker;
 
 const TRANSCRIPT_FAMILY: &str = "transcript";
+
+/// 錄音存檔資料夾：%APPDATA%\EchoDock\recordings
+fn recordings_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("EchoDock").join("recordings")
+}
+
+/// 使用者設定（字型、字級、朗讀語音）
+#[derive(Default)]
+struct Settings {
+    font_family: Option<String>,
+    font_size: Option<f32>,
+    voice_id: Option<String>,
+}
+
+fn settings_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("EchoDock").join("settings.json")
+}
+
+fn load_settings() -> Settings {
+    load_settings_from(&settings_path())
+}
+
+fn load_settings_from(path: &std::path::Path) -> Settings {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Settings::default();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Settings::default();
+    };
+    Settings {
+        font_family: v
+            .get("font_family")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        font_size: v.get("font_size").and_then(|x| x.as_f64()).map(|x| x as f32),
+        voice_id: v
+            .get("voice_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+    }
+}
+
+fn write_settings(
+    path: &std::path::Path,
+    font_family: Option<String>,
+    font_size: f32,
+    voice_id: Option<String>,
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let value = serde_json::json!({
+        "font_family": font_family,
+        "font_size": font_size,
+        "voice_id": voice_id,
+    });
+    std::fs::write(path, value.to_string())
+}
 
 /// 建立 egui 字型設定：
 /// - Proportional / Monospace 掛上系統 CJK 後備字型
@@ -110,6 +176,8 @@ enum Evt {
         text: String,
         words: Vec<tinyasr::Word>,
     },
+    /// 錄音已存成 WAV
+    AudioSaved(PathBuf),
     Error(String),
 }
 
@@ -146,10 +214,135 @@ struct App {
     /// 逐字稿字級
     font_size: f32,
 
+    /// SAPI 可用語音（含 NaturalVoiceSAPIAdapter 的自然語音）
+    voices: Vec<tts::VoiceInfo>,
+    /// 目前選用的朗讀語音 id（None = 系統預設）
+    voice_choice: Option<String>,
+    /// 朗讀控制器
+    tts: tts::Tts,
+    /// 全文朗讀狀態
+    reading: Option<ReadingState>,
+    /// 逐字稿高亮字元範圍（朗讀句或播放中的段落）
+    highlight: Option<(usize, usize)>,
+    /// 下一個要自動捲動到的字元索引
+    scroll_to_char: Option<usize>,
+    /// 目前高亮的播放段落索引
+    playback_highlight: Option<usize>,
+    /// 錄音回放播放器
+    player: playback::Player,
+    /// 最近一次錄音檔路徑
+    rec_path: Option<PathBuf>,
+
     models_dir: PathBuf,
     scroll_bottom: bool,
     /// 逐字稿捲動位置（用於拖曳選取文字到視窗邊緣時自動捲動）
     scroll_offset: f32,
+}
+
+/// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
+struct ReadingState {
+    sentences: Vec<(usize, usize)>,
+    current: usize,
+    last_completed: u64,
+}
+
+/// 取得指定字元範圍的文字
+fn slice_chars(text: &str, start: usize, end: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let start = start.min(chars.len());
+    let end = end.min(chars.len());
+    if start >= end {
+        return None;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// 把字元索引轉成位元組索引（用於切分 LayoutJob）
+fn char_to_byte(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+/// 將逐字稿切成句子（字元範圍），用於全文朗讀與高亮
+fn split_sentences(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let is_end = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?' | '.' | '\n');
+    while i < chars.len() {
+        if is_end(chars[i]) {
+            // 把句尾的引號、括號一起納入本句
+            let mut end = i + 1;
+            while end < chars.len()
+                && matches!(
+                    chars[end],
+                    '"' | '\'' | '”' | '’' | ')' | '）' | '」' | '』' | ']' | '】'
+                )
+            {
+                end += 1;
+            }
+            let mut s = start;
+            while s < end && chars[s].is_whitespace() {
+                s += 1;
+            }
+            let mut e = end;
+            while e > s && chars[e - 1].is_whitespace() {
+                e -= 1;
+            }
+            if s < e {
+                out.push((s, e));
+            }
+            start = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if start < chars.len() {
+        let mut s = start;
+        while s < chars.len() && chars[s].is_whitespace() {
+            s += 1;
+        }
+        let mut e = chars.len();
+        while e > s && chars[e - 1].is_whitespace() {
+            e -= 1;
+        }
+        if s < e {
+            out.push((s, e));
+        }
+    }
+    // 太長的句子再依逗號或長度切段，避免一次朗讀過久
+    const MAX_CHARS: usize = 120;
+    let mut refined = Vec::new();
+    for (s, e) in out {
+        let mut cur = s;
+        while e - cur > MAX_CHARS {
+            let mut cut = cur + MAX_CHARS;
+            for j in (cur + MAX_CHARS / 2..cur + MAX_CHARS).rev() {
+                if matches!(chars[j], '，' | ',' | '、' | '；' | ';' | '：' | ':') {
+                    cut = j + 1;
+                    break;
+                }
+            }
+            refined.push((cur, cut));
+            cur = cut;
+            while cur < e && chars[cur].is_whitespace() {
+                cur += 1;
+            }
+        }
+        if cur < e {
+            refined.push((cur, e));
+        }
+    }
+    refined
+}
+
+fn format_time(secs: f32) -> String {
+    let total = secs.max(0.0) as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 /// 從 TextEdit 的游標範圍取出選取的文字（egui 的索引是字元數）
@@ -177,9 +370,23 @@ fn selected_text(text: &str, range: egui::text::CursorRange) -> Option<String> {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = load_settings();
         // 字型：egui 預設字型不含 CJK，需載入 Windows 系統中文字型
         let font_entries = fonts::enumerate_system_fonts();
-        apply_fonts(&cc.egui_ctx, None);
+        let font_choice = settings.font_family.as_deref().and_then(|name| {
+            font_entries
+                .iter()
+                .position(|f| f.family.eq_ignore_ascii_case(name))
+        });
+        apply_fonts(&cc.egui_ctx, font_choice.and_then(|i| font_entries.get(i)));
+        let font_size = settings
+            .font_size
+            .map(|s| s.clamp(10.0, 48.0))
+            .unwrap_or(18.0);
+        let voices = tts::enumerate_voices();
+        let voice_choice = settings
+            .voice_id
+            .filter(|id| voices.iter().any(|v| &v.id == id));
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
@@ -211,8 +418,17 @@ impl App {
             words: Vec::new(),
             partial: String::new(),
             font_entries,
-            font_choice: None,
-            font_size: 18.0,
+            font_choice,
+            font_size,
+            voices,
+            voice_choice,
+            tts: tts::Tts::spawn(),
+            reading: None,
+            highlight: None,
+            scroll_to_char: None,
+            playback_highlight: None,
+            player: playback::Player::new(),
+            rec_path: None,
             models_dir,
             scroll_bottom: false,
             scroll_offset: 0.0,
@@ -249,10 +465,70 @@ impl eframe::App for App {
                         d.insert_temp(egui::Id::new("last_selection_range"), (0usize, 0usize));
                     });
                 }
+                Evt::AudioSaved(path) => {
+                    match self.player.load(&path) {
+                        Ok(()) => {
+                            self.status = format!("錄音已存檔：{}", path.display());
+                        }
+                        Err(e) => self.status = format!("載入錄音失敗：{e}"),
+                    }
+                    self.rec_path = Some(path);
+                }
                 Evt::Error(s) => {
                     self.status = format!("錯誤：{s}");
                     self.is_recording = false;
                 }
+            }
+        }
+        if let Some(e) = self.tts.take_error() {
+            self.status = format!("朗讀錯誤：{e}");
+            self.reading = None;
+            self.highlight = None;
+        }
+
+        // 全文朗讀：每唸完一句就往下一句
+        let full_text = self.transcript_text();
+        if let Some(state) = &mut self.reading {
+            let completed = self.tts.completed_count();
+            if completed > state.last_completed {
+                state.last_completed = completed;
+                state.current += 1;
+                if state.current < state.sentences.len() {
+                    let (a, b) = state.sentences[state.current];
+                    if let Some(s) = slice_chars(&full_text, a, b) {
+                        self.tts.speak(&s, self.voice_choice.as_deref());
+                        self.highlight = Some((a, b));
+                        self.scroll_to_char = Some(a);
+                    }
+                } else {
+                    self.reading = None;
+                    self.highlight = None;
+                }
+            }
+        }
+        // 錄音回放：依播放位置高亮目前段落
+        if self.reading.is_none() {
+            if self.player.is_playing() {
+                let pos = self.player.position_secs();
+                let mut char_pos = 0usize;
+                let mut found = None;
+                for (i, c) in self.captions.iter().enumerate() {
+                    let len = c.text.chars().count();
+                    if pos >= c.start && pos <= c.end.max(c.start + 0.2) {
+                        found = Some((i, char_pos, char_pos + len));
+                        break;
+                    }
+                    char_pos += len + 1;
+                }
+                if let Some((i, a, b)) = found {
+                    if self.playback_highlight != Some(i) {
+                        self.playback_highlight = Some(i);
+                        self.highlight = Some((a, b));
+                        self.scroll_to_char = Some(a);
+                    }
+                }
+            } else if self.playback_highlight.take().is_some() {
+                self.highlight = None;
             }
         }
 
@@ -338,15 +614,20 @@ impl eframe::App for App {
                 if choice != self.font_choice {
                     self.font_choice = choice;
                     apply_fonts(ctx, self.font_choice.and_then(|i| self.font_entries.get(i)));
+                    self.save_settings();
                 }
                 ui.separator();
                 ui.label("字級：");
+                let old_size = self.font_size;
                 if ui.button("A-").clicked() {
                     self.font_size = (self.font_size - 2.0).max(10.0);
                 }
                 ui.label(format!("{:.0}", self.font_size));
                 if ui.button("A+").clicked() {
                     self.font_size = (self.font_size + 2.0).min(48.0);
+                }
+                if self.font_size != old_size {
+                    self.save_settings();
                 }
                 ui.separator();
                 if ui.button("簡→繁").clicked() {
@@ -376,22 +657,177 @@ impl eframe::App for App {
                     });
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("朗讀：");
+                let sel_now = ui
+                    .data(|d| d.get_temp::<String>(egui::Id::new("last_selection")))
+                    .filter(|s| !s.is_empty());
+                let has_text = !self.captions.is_empty();
+                if self.tts.is_speaking() {
+                    if ui.button("⏹ 停止朗讀").clicked() {
+                        self.tts.stop();
+                        self.reading = None;
+                        self.highlight = None;
+                    }
+                } else {
+                    if ui
+                        .add_enabled(sel_now.is_some(), egui::Button::new("🔊 朗讀選取"))
+                        .clicked()
+                    {
+                        if let Some(s) = sel_now {
+                            self.reading = None;
+                            self.highlight = None;
+                            self.tts.speak(&s, self.voice_choice.as_deref());
+                        }
+                    }
+                    if ui
+                        .add_enabled(has_text, egui::Button::new("🔊 朗讀全文"))
+                        .clicked()
+                    {
+                        let text = self.transcript_text();
+                        let sentences = split_sentences(&text);
+                        if let Some(&(a, b)) = sentences.first() {
+                            if let Some(s) = slice_chars(&text, a, b) {
+                                let last_completed = self.tts.completed_count();
+                                self.reading = Some(ReadingState {
+                                    sentences,
+                                    current: 0,
+                                    last_completed,
+                                });
+                                self.highlight = Some((a, b));
+                                self.scroll_to_char = Some(a);
+                                self.tts.speak(&s, self.voice_choice.as_deref());
+                            }
+                        }
+                    }
+                }
+                let voice_name = self
+                    .voice_choice
+                    .as_ref()
+                    .and_then(|id| self.voices.iter().find(|v| &v.id == id))
+                    .map(|v| v.name.clone())
+                    .unwrap_or_else(|| "系統預設".to_string());
+                let mut voice_choice = self.voice_choice.clone();
+                egui::ComboBox::from_id_salt("tts_voice")
+                    .selected_text(voice_name)
+                    .width(260.0)
+                    .height(360.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut voice_choice, None, "系統預設");
+                        for v in &self.voices {
+                            ui.selectable_value(&mut voice_choice, Some(v.id.clone()), &v.name);
+                        }
+                    });
+                if voice_choice != self.voice_choice {
+                    self.voice_choice = voice_choice;
+                    self.save_settings();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_text, egui::Button::new("🎙 匯出配音 WAV"))
+                    .clicked()
+                {
+                    self.export_voiceover();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("回放：");
+                let loaded = self.player.is_loaded();
+                if self.player.is_playing() {
+                    if ui.button("⏸ 暫停").clicked() {
+                        self.player.pause();
+                    }
+                } else if ui.add_enabled(loaded, egui::Button::new("▶ 播放")).clicked() {
+                    let mut start = self.player.position_secs();
+                    if start >= self.player.duration_secs() - 0.05 {
+                        start = 0.0;
+                    }
+                    if let Err(e) = self.player.play_from(start) {
+                        self.status = format!("播放失敗：{e}");
+                    }
+                }
+                if ui.add_enabled(loaded, egui::Button::new("⏹ 停止")).clicked() {
+                    self.player.stop();
+                    self.playback_highlight = None;
+                    if self.reading.is_none() {
+                        self.highlight = None;
+                    }
+                }
+                ui.label(format!(
+                    "{} / {}",
+                    format_time(self.player.position_secs()),
+                    format_time(self.player.duration_secs())
+                ));
+                if let Some(p) = &self.rec_path {
+                    ui.label(format!(
+                        "錄音：{}",
+                        p.file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    ));
+                }
+            });
             ui.separator();
             let tfont = transcript_font(self.font_size);
             // 整份逐字稿組成單一文字區，才能跨行選取與右鍵複製
-            let mut transcript_text = String::new();
-            for (i, c) in self.captions.iter().enumerate() {
-                if i > 0 {
-                    transcript_text.push('\n');
-                }
-                transcript_text.push_str(&c.text);
-            }
+            let transcript_text = self.transcript_text();
             let mut scroll_to_bottom = false;
             if self.scroll_bottom && !transcript_text.is_empty() {
                 scroll_to_bottom = true;
                 self.scroll_bottom = false;
             }
             let mut edit_text = transcript_text.clone();
+            let mut speak_request: Option<String> = None;
+            let mut seek_to: Option<f32> = None;
+            // 每個段落對應的字元範圍與起始時間（點擊逐字稿跳轉播放位置用）
+            let caption_ranges: Vec<(usize, usize, f32)> = {
+                let mut ranges = Vec::new();
+                let mut off = 0usize;
+                for c in &self.captions {
+                    let len = c.text.chars().count();
+                    ranges.push((off, off + len, c.start));
+                    off += len + 1;
+                }
+                ranges
+            };
+            let has_recording = self.player.is_loaded();
+            let highlight = self.highlight;
+            // 逐字稿行距與字距：依字級等比放大，提升長篇閱讀舒適度
+            let line_height = (self.font_size * 1.6).round();
+            let letter_spacing = (self.font_size * 0.08).round();
+            let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                let mut fmt = egui::TextFormat {
+                    font_id: tfont.clone(),
+                    color: ui.visuals().text_color(),
+                    extra_letter_spacing: letter_spacing,
+                    line_height: Some(line_height),
+                    ..Default::default()
+                };
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = wrap_width;
+                match highlight {
+                    Some((a, b)) if a < b => {
+                        let start = char_to_byte(text, a);
+                        let end = char_to_byte(text, b).min(text.len());
+                        if start > 0 {
+                            job.append(&text[..start], 0.0, fmt.clone());
+                        }
+                        if end > start {
+                            let mut hfmt = fmt.clone();
+                            hfmt.background = ui.visuals().selection.bg_fill;
+                            job.append(&text[start..end], 0.0, hfmt);
+                        }
+                        if end < text.len() {
+                            job.append(&text[end..], 0.0, fmt.clone());
+                        }
+                    }
+                    _ => {
+                        fmt.color = ui.visuals().text_color();
+                        job.append(text, 0.0, fmt);
+                    }
+                }
+                ui.fonts(|f| f.layout_job(job))
+            };
             let scroll_out = egui::ScrollArea::vertical()
                 .id_salt("transcript")
                 .auto_shrink([false; 2])
@@ -401,11 +837,24 @@ impl eframe::App for App {
                     let out = egui::TextEdit::multiline(&mut edit_text)
                         .id_salt("transcript_edit")
                         .font(tfont.clone())
+                        .layouter(&mut layouter)
                         .frame(false)
                         .margin(egui::Margin::same(0.0))
                         .desired_width(f32::INFINITY)
                         .desired_rows(1)
                         .show(ui);
+                    if has_recording && out.response.clicked() {
+                        // 點擊逐字稿段落：把播放位置移到該段開頭（播放中則直接跳播）
+                        if let Some(r) = out.state.cursor.char_range() {
+                            let idx = r.primary.index.min(r.secondary.index);
+                            if let Some(&(_, _, start)) = caption_ranges
+                                .iter()
+                                .find(|(a, b, _)| idx >= *a && idx <= *b)
+                            {
+                                seek_to = Some(start);
+                            }
+                        }
+                    }
                     let selected = out
                         .cursor_range
                         .and_then(|r| selected_text(&transcript_text, r))
@@ -459,10 +908,38 @@ impl eframe::App for App {
                             ui.ctx().copy_text(transcript_text.clone());
                             ui.close_menu();
                         }
+                        if ui.button("🔊 朗讀選取文字").clicked() {
+                            let to_read = selected.clone().or_else(|| {
+                                ui.data(|d| d.get_temp::<String>(egui::Id::new("last_selection")))
+                            });
+                            if let Some(s) = to_read {
+                                speak_request = Some(s);
+                            }
+                            ui.close_menu();
+                        }
                     });
                     out.response
                 });
             self.scroll_offset = scroll_out.state.offset.y;
+            if let Some(text) = speak_request {
+                self.reading = None;
+                self.highlight = None;
+                self.tts.speak(&text, self.voice_choice.as_deref());
+            }
+            if let Some(t) = seek_to {
+                if self.reading.take().is_some() {
+                    self.tts.stop();
+                }
+                self.playback_highlight = None;
+                if self.player.is_playing() {
+                    if let Err(e) = self.player.play_from(t) {
+                        self.status = format!("播放失敗：{e}");
+                    }
+                } else {
+                    self.player.seek(t);
+                    self.highlight = None;
+                }
+            }
 
             // 拖曳選取文字到可視區上/下邊緣時自動捲動，讓選取能延伸超出畫面
             let edit_resp = scroll_out.inner;
@@ -472,6 +949,27 @@ impl eframe::App for App {
             if scroll_to_bottom {
                 // 新內容出現時捲到底部（下一幀套用）
                 self.scroll_offset = max_offset;
+                ctx.request_repaint();
+            }
+            if let Some(char_idx) = self.scroll_to_char.take() {
+                // 朗讀／播放高亮換段時，把該段捲到可視範圍
+                let prefix: String = transcript_text.chars().take(char_idx).collect();
+                let wrap_width = scroll_out.inner_rect.width().max(50.0);
+                let mut job = egui::text::LayoutJob::simple(
+                    prefix,
+                    tfont.clone(),
+                    egui::Color32::WHITE,
+                    wrap_width,
+                );
+                for section in &mut job.sections {
+                    section.format.line_height = Some(line_height);
+                    section.format.extra_letter_spacing = letter_spacing;
+                }
+                let galley = ctx.fonts(|f| f.layout_job(job));
+                let y = galley.size().y;
+                let view_h = view_rect.height();
+                let target = (y - view_h * 0.35).clamp(0.0, max_offset);
+                self.scroll_offset = target;
                 ctx.request_repaint();
             }
             if edit_resp.dragged() && max_offset > 0.0 {
@@ -507,9 +1005,64 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.save_settings();
+        self.tts.shutdown();
         let _ = self.cmd_tx.send(Cmd::Quit);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
+        }
+    }
+}
+
+impl App {
+    /// 把逐字稿段落串成單一文字（段落間以換行分隔）
+    fn transcript_text(&self) -> String {
+        let mut text = String::new();
+        for (i, c) in self.captions.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&c.text);
+        }
+        text
+    }
+
+    fn export_voiceover(&mut self) {
+        let text = self.transcript_text();
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("WAV 音訊 (*.wav)", &["wav"])
+            .set_file_name("EchoDock-配音.wav")
+            .save_file()
+        else {
+            return;
+        };
+        let path = if path.extension().is_none() {
+            path.with_extension("wav")
+        } else {
+            path
+        };
+        self.status = "正在產生配音音檔…".to_string();
+        match tts::export_wav(&text, self.voice_choice.as_deref(), &path) {
+            Ok(()) => self.status = format!("配音音檔已匯出：{}", path.display()),
+            Err(e) => self.status = format!("匯出配音失敗：{e}"),
+        }
+    }
+
+    fn save_settings(&self) {
+        let font_family = self
+            .font_choice
+            .and_then(|i| self.font_entries.get(i))
+            .map(|f| f.family.clone());
+        if let Err(e) = write_settings(
+            &settings_path(),
+            font_family,
+            self.font_size,
+            self.voice_choice.clone(),
+        ) {
+            eprintln!("儲存設定失敗：{e}");
         }
     }
 }
@@ -823,6 +1376,46 @@ mod tests {
             end,
             join,
         }
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("echodock-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        write_settings(
+            &path,
+            Some("Microsoft YaHei".to_string()),
+            26.0,
+            Some("voice-abc".to_string()),
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.font_family.as_deref(), Some("Microsoft YaHei"));
+        assert_eq!(s.font_size, Some(26.0));
+        assert_eq!(s.voice_id.as_deref(), Some("voice-abc"));
+        // 不存在的設定檔要回傳預設值
+        let missing = load_settings_from(&dir.join("missing.json"));
+        assert!(missing.font_family.is_none() && missing.font_size.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sentences_handles_punctuation_and_newlines() {
+        let text = "第一句。第二句！\n第三句？English sentence. Next one!";
+        let s = split_sentences(text);
+        let pieces: Vec<String> = s
+            .iter()
+            .map(|&(a, b)| slice_chars(text, a, b).unwrap())
+            .collect();
+        assert_eq!(
+            pieces,
+            vec!["第一句。", "第二句！", "第三句？", "English sentence.", "Next one!"]
+        );
+        // 長句依長度切段
+        let long: String = "字".repeat(300);
+        let parts = split_sentences(&long);
+        assert!(parts.len() >= 3);
+        assert!(parts.iter().all(|&(a, b)| b - a <= 120));
     }
 
     #[test]
