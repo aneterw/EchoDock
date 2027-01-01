@@ -184,5 +184,23 @@
     "speak_selection": "Read Selection",
     "stats_chars": "Chars: ",
     "stats_words": " words"
+  },
+  "summary": {
+    "heading": "Transcript Summary",
+    "provider_label": "Model Provider:",
+    "provider_ollama": "Local Ollama",
+    "provider_openai": "OpenAI Compatible API",
+    "base_url_label": "Base URL:",
+    "api_key_label": "API Key:",
+    "model_label": "Model:",
+    "refresh_models": "Refresh Model List",
+    "temperature_label": "Temperature:",
+    "max_tokens_label": "Max Tokens:",
+    "summarize_button": "Generate Summary",
+    "summarizing": "Generating summary...",
+    "summarize_done": "Summary generated",
+    "summarize_failed": "Summary generation failed:",
+    "summary_title": "Transcript Summary Result",
+    "copy_summary": "Copy Summary"
   }
 }

@@ -170,15 +170,8 @@ pub fn launch_silent_installer(
     install_dir: &Path,
     exe_path: &Path,
 ) -> Result<(), String> {
-    // 先結束舊版 EchoDock，避免安裝程式鎖定執行檔
-    let _ = Command::new("taskkill")
-        .args(["/IM", "EchoDock.exe", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-
     // 直接啟動 NSIS 安裝程式（靜默安裝），不經過 cmd.exe，避免終端視窗閃爍
+    // 安裝程式會處理舊版檔案鎖定問題，不需要事先 taskkill（避免殺掉自己）
     let mut cmd = Command::new(setup_path);
     cmd.arg("/S")
         .arg(format!("/D={}", install_dir.display()))
@@ -187,7 +180,8 @@ pub fn launch_silent_installer(
         .stderr(Stdio::null());
     cmd.spawn().map_err(|e| e.to_string())?;
 
-    Ok(())
+    // 安裝程式已在背景啟動，當前進程可安全退出
+    std::process::exit(0);
 }
 
 #[cfg(test)]
