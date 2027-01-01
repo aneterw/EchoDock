@@ -1,7 +1,7 @@
-﻿; EchoDock 0.5.2 NSIS installer script
-; Usage: makensis EchoDock.nsi  ->  produces dist/EchoDock-0.5.2-setup.exe
+﻿; EchoDock 0.5.3 NSIS installer script
+; Usage: makensis EchoDock.nsi  ->  produces dist/EchoDock-0.5.3-setup.exe
 !define APP_NAME "EchoDock"
-!define APP_VERSION "0.5.2"
+!define APP_VERSION "0.5.3"
 !define APP_PUB "aneterw"
 !define SRC_EXE "L:\Projects\EchoDock\dist\EchoDock\EchoDock.exe"
 !define SRC_MODELS "L:\Projects\EchoDock\dist\EchoDock\models"
@@ -12,6 +12,9 @@ Unicode true
 !define MUI_ICON "L:\Projects\EchoDock\assets\EchoDock.ico"
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
+!include "StrFunc.nsh"
+${Using:StrFunc} StrStr
 
 Name "EchoDock ${APP_VERSION}"
 OutFile "${OUT_FILE}"
@@ -45,6 +48,24 @@ LangString SEC_STARTMENU ${LANG_TRADCHINESE} "建立開始功能表捷徑"
 
 Function .onInit
   !insertmacro MUI_LANGDLL_DISPLAY
+  ${GetParameters} $R0
+  ${StrStr} $R1 "$R0" "/D="
+  ${If} $R1 == ""
+    ReadRegStr $0 HKLM "Software\${APP_PUB}\${APP_NAME}" "InstallDir"
+    ${If} $0 != ""
+      ${IfNot} ${FileExists} "$0\EchoDock.exe"
+        DeleteRegValue HKLM "Software\${APP_PUB}\${APP_NAME}" "InstallDir"
+        DeleteRegValue HKLM "Software\${APP_PUB}\${APP_NAME}" "DisplayVersion"
+        ReadRegStr $3 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString"
+        ${If} $3 != ""
+          ${IfNot} ${FileExists} "$3"
+            DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+          ${EndIf}
+        ${EndIf}
+        StrCpy $INSTDIR "$PROGRAMFILES64\${APP_NAME}"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} ${Silent}
     nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /IM EchoDock.exe /F'
     Pop $0
