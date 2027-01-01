@@ -10,12 +10,20 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod edge_tts;
 mod fonts;
 mod i18n;
 mod playback;
 mod tts;
 mod updater;
 mod worker;
+
+/// 背景匯出配音 WAV 執行緒回傳的事件
+enum VoiceoverEvt {
+    Progress(String),
+    Done { path: String, summary: String },
+    Error(String),
+}
 
 const TRANSCRIPT_FAMILY: &str = "transcript";
 
@@ -281,6 +289,10 @@ struct App {
     voiceover_export_dialog_open: bool,
     /// 語音配音對話框是否應關閉（由按鈕點擊設定）
     voiceover_export_should_close: bool,
+    /// 背景匯出配音 WAV 的結果通道（Some 表示匯出中）
+    voiceover_rx: Option<mpsc::Receiver<VoiceoverEvt>>,
+    /// 目前逐字稿是否來自匯入的字幕/文字檔（true 時匯出配音直接保留原始每條 cue 的時間軸）
+    has_imported_cues: bool,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -672,6 +684,8 @@ impl App {
             voiceover_export_path: None,
             voiceover_export_dialog_open: false,
             voiceover_export_should_close: false,
+            voiceover_rx: None,
+            has_imported_cues: false,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
@@ -716,6 +730,34 @@ impl eframe::App for App {
                 }
             }
         }
+        // 排空配音 WAV 背景匯出進度與結果
+        let mut voiceover_finished = false;
+        if let Some(rx) = &self.voiceover_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    VoiceoverEvt::Progress(msg) => {
+                        self.status = msg;
+                    }
+                    VoiceoverEvt::Done { path, summary } => {
+                        self.status = format!(
+                            "{} {} ({})",
+                            i18n::t("tts.voiceover_exported"),
+                            path,
+                            summary
+                        );
+                        self.voiceover_export_done = Some(path);
+                        voiceover_finished = true;
+                    }
+                    VoiceoverEvt::Error(err) => {
+                        self.status = format!("{} {}", i18n::t("tts.voiceover_export_failed"), err);
+                        voiceover_finished = true;
+                    }
+                }
+            }
+        }
+        if voiceover_finished {
+            self.voiceover_rx = None;
+        }
         // 排空所有 ASR 事件
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
@@ -733,12 +775,14 @@ impl eframe::App for App {
                     }
                 }
                 Evt::Commit { text, start, end, words } => {
+                    self.has_imported_cues = false;
                     self.captions.push(Caption { start, end, text });
                     self.words.extend(words);
                     self.scroll_bottom = true;
                 }
                 Evt::Replace { start, end, text, words } => {
                     // tinypar 全文重新排版：取代所有已定案內容
+                    self.has_imported_cues = false;
                     self.captions.clear();
                     self.captions.push(Caption { start, end, text });
                     self.words = words;
@@ -908,6 +952,7 @@ impl eframe::App for App {
                     self.import_transcript();
                 }
                 if ui.button(i18n::t("transcript.clear_button")).clicked() {
+                    self.has_imported_cues = false;
                     self.captions.clear();
                     self.words.clear();
                     self.partial.clear();
@@ -1046,8 +1091,9 @@ impl eframe::App for App {
                     self.save_settings();
                 }
                 ui.separator();
+                let exporting = self.voiceover_rx.is_some();
                 if ui
-                    .add_enabled(has_text, egui::Button::new(i18n::t("tts.export_voiceover")))
+                    .add_enabled(has_text && !exporting, egui::Button::new(i18n::t("tts.export_voiceover")))
                     .clicked()
                 {
                     self.export_voiceover();
@@ -1447,7 +1493,8 @@ impl eframe::App for App {
         let active = self.is_recording
             || self.player.is_playing()
             || self.reading.is_some()
-            || self.tts.is_speaking();
+            || self.tts.is_speaking()
+            || self.voiceover_rx.is_some();
         ctx.request_repaint_after(Duration::from_millis(if active { 40 } else { 200 }));
     }
 
@@ -1524,8 +1571,24 @@ impl App {
     }
 
     fn export_voiceover(&mut self) {
-        let text = self.transcript_text();
-        if text.trim().is_empty() {
+        if self.voiceover_rx.is_some() {
+            return;
+        }
+        let cues = if self.has_imported_cues && !self.captions.is_empty() {
+            // 匯入字幕時直接保留每一條原始 cue 的起訖時間，與 srt-edge-tts 行為一致
+            self.captions
+                .iter()
+                .map(|c| Cue {
+                    start: c.start,
+                    end: c.end,
+                    text: c.text.clone(),
+                })
+                .collect()
+        } else {
+            // 麥克風錄音時使用詞級時間戳重新切出精準句段
+            self.subtitle_cues()
+        };
+        if cues.is_empty() || self.transcript_text().trim().is_empty() {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
@@ -1540,166 +1603,114 @@ impl App {
         } else {
             path
         };
-        let use_edge_tts = Self::is_edge_tts_available();
-        if use_edge_tts {
-            self.status = i18n::t("tts.edge_tts_generating");
+
+        let selected_voice_name = self
+            .voice_choice
+            .as_deref()
+            .and_then(|id| self.voices.iter().find(|v| v.id == id))
+            .map(|v| v.name.as_str());
+        let edge_voice = edge_tts::resolve_edge_voice(
+            self.voice_choice.as_deref(),
+            selected_voice_name,
+            &self.lang,
+        );
+
+        let target_end_ms = if self.player.is_loaded() {
+            Some((self.player.duration_secs().max(0.0) as f64 * 1000.0).round() as u64)
         } else {
-            self.status = i18n::t("tts.generating_voiceover");
-        }
-        let target_duration = if self.player.is_loaded() {
-            self.player.duration_secs()
-        } else {
-            self.subtitle_duration_secs()
-        };
-        let result = if target_duration > 0.0 {
-            if use_edge_tts {
-                Self::edge_tts_synthesize_blocking(&text, "zh-CN-YunxiNeural", &path)
+            let sub_dur = self.subtitle_duration_secs();
+            if sub_dur > 0.0 {
+                Some((sub_dur as f64 * 1000.0).round() as u64)
             } else {
-                tts::export_wav_with_duration(&text, self.voice_choice.as_deref(), &path, target_duration)
+                None
             }
-        } else {
-            tts::export_wav(&text, self.voice_choice.as_deref(), &path)
         };
-        match result {
-            Ok(()) => {
-                self.status = format!("{} {}", i18n::t("tts.voiceover_exported"), path.display());
-                self.voiceover_export_done = Some(path.to_string_lossy().to_string());
+
+        let input_cues: Vec<edge_tts::InputCue> = cues
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| edge_tts::InputCue {
+                index: i + 1,
+                start_ms: (c.start.max(0.0) as f64 * 1000.0).round() as u64,
+                end_ms: (c.end.max(0.0) as f64 * 1000.0).round() as u64,
+                text: c.text,
+            })
+            .collect();
+
+        let options = edge_tts::ExportOptions {
+            voice: edge_voice.clone(),
+            target_end_ms,
+            ..Default::default()
+        };
+
+        self.status = format!("{} ({})", i18n::t("tts.edge_tts_generating"), edge_voice);
+        let (tx, rx) = mpsc::channel();
+        self.voiceover_rx = Some(rx);
+
+        thread::spawn(move || {
+            let voice_label = options.voice.clone();
+            let result = edge_tts::export_cues_to_wav_blocking(
+                &input_cues,
+                &path,
+                &options,
+                |progress| {
+                    let msg = match progress {
+                        edge_tts::ExportProgress::Chunk {
+                            current,
+                            total,
+                            chars,
+                        } => format!(
+                            "Edge TTS 合成第 {current}/{total} 批（{chars} 字，{voice_label}）..."
+                        ),
+                        edge_tts::ExportProgress::Assembling => {
+                            "Edge TTS 正在對齊並寫入 WAV...".to_string()
+                        }
+                    };
+                    let _ = tx.send(VoiceoverEvt::Progress(msg));
+                },
+            );
+            match result {
+                Ok(report) => {
+                    let dur_secs = report.stats.final_duration_ms as f64 / 1000.0;
+                    let summary = if report.aligned {
+                        if report.stats.overlapped_clips > 0 {
+                            format!(
+                                "{voice_label}, {} Hz, {:.1}s, {} 句 / {} 批 / {} 片段（{} 段加速，{} 段略長順延）",
+                                report.sample_rate,
+                                dur_secs,
+                                report.cue_count,
+                                report.chunk_count,
+                                report.stats.total_clips,
+                                report.stats.sped_up_clips,
+                                report.stats.overlapped_clips
+                            )
+                        } else {
+                            format!(
+                                "{voice_label}, {} Hz, {:.1}s, {} 句 / {} 批 / {} 片段（{} 段自動加速對齊）",
+                                report.sample_rate,
+                                dur_secs,
+                                report.cue_count,
+                                report.chunk_count,
+                                report.stats.total_clips,
+                                report.stats.sped_up_clips
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{voice_label}, {} Hz, {:.1}s, {} 批",
+                            report.sample_rate, dur_secs, report.chunk_count
+                        )
+                    };
+                    let _ = tx.send(VoiceoverEvt::Done {
+                        path: path.to_string_lossy().to_string(),
+                        summary,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(VoiceoverEvt::Error(err));
+                }
             }
-            Err(e) => self.status = format!("{} {}", i18n::t("tts.voiceover_export_failed"), e),
-        }
-    }
-    
-    /// 檢查 Edge TTS 是否可用（檢查 edge-tts 命令是否存在）
-    fn is_edge_tts_available() -> bool {
-        std::process::Command::new("edge-tts")
-            .arg("--help")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    /// Edge TTS 同步合成（阻塞版本，供主執行緒呼叫）
-    fn edge_tts_synthesize_blocking(
-        text: &str,
-        voice: &str,
-        output_path: &std::path::Path,
-    ) -> Result<(), String> {
-        // 1. 清理文字
-        let cleaned = clean_text_for_tts(text);
-        if cleaned.trim().is_empty() {
-            return Err("清理後文字為空".to_string());
-        }
-
-        // 2. 分段（每段最多 950 字）
-        let chunks = split_text_into_chunks(&cleaned, 950);
-        println!("分為 {} 段進行合成", chunks.len());
-
-        // 3. 建立臨時目錄
-        let temp_dir = std::env::temp_dir().join(format!("echodock_edge_tts_{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir).map_err(|e| format!("建立暫存目錄失敗：{e}"))?;
-
-        // 3. 逐段合成
-        let mut chunk_paths = Vec::new();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let chunk_path = std::env::temp_dir().join(format!("echodock_chunk_{}_{}.wav", std::process::id(), i));
-            Self::synthesize_chunk_static(chunk, "zh-CN-YunxiNeural", &chunk_path)?;
-            println!("已完成第 {}/{} 段", i + 1, chunks.len());
-            chunk_paths.push(chunk_path);
-        }
-
-        // 4. 合併音訊
-        let paths_ref: Vec<&std::path::Path> = chunk_paths.iter().map(|p| p.as_path()).collect();
-        Self::merge_wav_files_static(&chunk_paths.iter().map(|p| p.as_path()).collect::<Vec<_>>(), output_path)?;
-
-        // 5. 清理暫存檔
-        for path in chunk_paths {
-            let _ = std::fs::remove_file(path);
-        }
-
-        Ok(())
-    }
-
-        /// Edge TTS 合成單段文字（呼叫 edge-tts 命令列工具，隱藏終端視窗）
-        fn synthesize_chunk_static(text: &str, voice: &str, output_path: &std::path::Path) -> Result<(), String> {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            
-            let output = std::process::Command::new("edge-tts")
-                .args([
-                    "--text", text,
-                    "--voice", voice,
-                    "--write-media", output_path.to_str().ok_or("無效路徑")?,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("執行 edge-tts 失敗：{e}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("edge-tts 執行失敗：{stderr}"));
-        }
-        Ok(())
-    }
-
-    /// 合併多個 WAV 檔案（假設所有檔案格式相同：16kHz, 16-bit, mono）
-    fn merge_wav_files_static(input_paths: &[&std::path::Path], output_path: &std::path::Path) -> Result<(), String> {
-        use std::fs;
-
-        if input_paths.is_empty() {
-            return Err("無輸入檔案".to_string());
-        }
-
-        // 讀取第一個檔案作為基準
-        let mut combined_data = fs::read(input_paths[0])
-            .map_err(|e| format!("讀取第一個檔案失敗：{e}"))?;
-
-        if combined_data.len() < 44 || &combined_data[0..4] != b"RIFF" || &combined_data[8..12] != b"WAVE" {
-            return Err("不是有效的 WAV 檔案".to_string());
-        }
-
-        // 解析第一個檔案的格式資訊
-        let channels = u16::from_le_bytes([combined_data[22], combined_data[23]]) as u32;
-        let sample_rate = u32::from_le_bytes([combined_data[24], combined_data[25], combined_data[26], combined_data[27]]);
-        let bits_per_sample = u16::from_le_bytes([combined_data[34], combined_data[35]]);
-
-        // 驗證是我們預期的格式：16kHz, 16-bit, mono
-        if sample_rate != 16000 || bits_per_sample != 16 {
-            return Err("不支援的 WAV 格式（需 16kHz, 16-bit）".to_string());
-        }
-
-        // 合併剩餘檔案
-        for path in &input_paths[1..] {
-            let data = fs::read(path).map_err(|e| format!("讀取檔案失敗：{e}"))?;
-
-            if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-                return Err(format!("{:?} 不是有效的 WAV 檔案", path));
-            }
-
-            // 驗證格式一致
-            let ch = u16::from_le_bytes([data[22], data[23]]) as u32;
-            let sr = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
-            let bps = u16::from_le_bytes([data[34], data[35]]);
-
-            if ch != 1 || sr != 16000 || bps != 16 {
-                return Err(format!("{:?} 格式不一致，需 16kHz 16-bit mono", path));
-            }
-
-            // 附加音訊資料（跳過 44 字節標頭）
-            combined_data.extend_from_slice(&data[44..]);
-        }
-
-        // 更新標頭：檔案大小、資料大小
-        let new_file_size = 36 + (combined_data.len() - 44) as u32;
-        let new_data_size = (combined_data.len() - 44) as u32;
-
-        let mut result = combined_data.clone();
-        result[4..8].copy_from_slice(&(combined_data.len() as u32 + 36 - 8).to_le_bytes()); // RIFF chunk size
-        result[40..44].copy_from_slice(&(combined_data.len() as u32 - 44).to_le_bytes()); // data chunk size
-
-        fs::write(output_path, &combined_data)
-            .map_err(|e| format!("寫入合併檔案失敗：{e}"))?;
-
-        Ok(())
+        });
     }
 
     fn save_settings(&self) {
@@ -1808,6 +1819,7 @@ impl App {
         };
         self.captions = captions;
         self.words = words;
+        self.has_imported_cues = !self.captions.is_empty();
         if let Some(l) = lang {
             self.lang = l;
             self.sent_lang = self.lang.clone();
@@ -2009,49 +2021,51 @@ fn parse_srt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
     let mut captions = Vec::new();
     let mut words = Vec::new();
     let mut lang = None;
-    
-    // 先按行分割，再按 SRT 區塊解析（更穩健：支援無尾隨空行、不同換行符）
+
+    // 去除 UTF-8 BOM，按行分割解析（支援無尾隨空行、不同換行符）
+    let content = content.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = content.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
-        
+
         // 跳過空行
         if line.is_empty() {
             i += 1;
             continue;
         }
-        
+
         // 跳過標題行
-        if lines[i].starts_with("# EchoDock") {
+        if line.starts_with("# EchoDock") {
             i += 1;
             continue;
         }
-        if lines[i].starts_with("語言：") || lines[i].starts_with("Language:") {
-            lang = Some(lines[i].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+        if line.starts_with("語言：") || line.starts_with("Language:") {
+            lang = Some(line.split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
             i += 1;
             continue;
         }
-        
+
         // 序號行（可選，直接跳過）
-        if lines[i].chars().all(|c| c.is_ascii_digit()) {
+        if line.chars().all(|c| c.is_ascii_digit()) {
             i += 1;
         }
-        
+
         // 時間碼行
         if i < lines.len() {
-            if let Some(time_line) = lines[i].split_once(" --> ") {
+            if let Some(time_line) = lines[i].trim().split_once("-->") {
                 let start = parse_timestamp(time_line.0.trim());
-                let end = parse_timestamp(time_line.1.trim());
-                
+                let end_str = time_line.1.split_whitespace().next().unwrap_or("");
+                let end = parse_timestamp(end_str);
+
                 // 收集文字行（直到空行或結束）
                 let mut text_lines = Vec::new();
                 i += 1;
                 while i < lines.len() && !lines[i].trim().is_empty() {
-                    text_lines.push(lines[i]);
+                    text_lines.push(lines[i].trim());
                     i += 1;
                 }
-                
+
                 let text = text_lines.join("\n");
                 if !text.trim().is_empty() {
                     captions.push(Caption { start, end, text: text.clone() });
@@ -2072,12 +2086,13 @@ fn parse_vtt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
     let mut captions = Vec::new();
     let mut words = Vec::new();
     let mut lang = None;
-    
+
+    let content = content.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = content.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
-        
+
         if line.is_empty() {
             i += 1;
             continue;
@@ -2086,28 +2101,29 @@ fn parse_vtt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
             i += 1;
             continue;
         }
-        if lines[i].starts_with("# EchoDock") {
+        if line.starts_with("# EchoDock") {
             i += 1;
             continue;
         }
-        if lines[i].starts_with("語言：") || lines[i].starts_with("Language:") {
-            lang = Some(lines[i].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+        if line.starts_with("語言：") || line.starts_with("Language:") {
+            lang = Some(line.split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
             i += 1;
             continue;
         }
-        
+
         // 時間碼行
-        if let Some((start_str, end_str)) = lines[i].split_once(" --> ") {
+        if let Some((start_str, rest)) = line.split_once("-->") {
             let start = parse_timestamp(start_str.trim());
-            let end = parse_timestamp(end_str.trim());
-            
+            let end_str = rest.split_whitespace().next().unwrap_or("");
+            let end = parse_timestamp(end_str);
+
             let mut text_lines = Vec::new();
             i += 1;
             while i < lines.len() && !lines[i].trim().is_empty() {
-                text_lines.push(lines[i]);
+                text_lines.push(lines[i].trim());
                 i += 1;
             }
-            
+
             let text = text_lines.join("\n");
             if !text.trim().is_empty() {
                 captions.push(Caption { start, end, text: text.clone() });
@@ -2126,8 +2142,8 @@ fn parse_txt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
     let mut words = Vec::new();
     let mut lang = None;
     let mut current_time = 0.0f32;
-    
-    for line in content.lines() {
+
+    for line in content.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -2167,18 +2183,26 @@ fn parse_txt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
     (captions, words, lang)
 }
 
-/// 解析時間戳記 (支援 SRT: 00:00:00,000 和 VTT: 00:00:00.000)
+/// 解析時間戳記 (支援 SRT: 00:00:00,000 和 VTT: 00:00:00.000 或 MM:SS.mmm)
 fn parse_timestamp(ts: &str) -> f32 {
-    let ts = ts.replace(',', ".");
-    let parts: Vec<&str> = ts.split(':').collect();
-    if parts.len() != 3 {
-        return 0.0;
-    }
-    let h: f32 = parts[0].parse().unwrap_or(0.0);
-    let m: f32 = parts[1].parse().unwrap_or(0.0);
-    let sec_parts: Vec<&str> = parts[2].split('.').collect();
-    let s: f32 = sec_parts[0].parse().unwrap_or(0.0);
-    let ms: f32 = sec_parts.get(1).map(|p| p.parse().unwrap_or(0)).unwrap_or(0) as f32;
+    let ts = ts.trim().replace(',', ".");
+    let (hms, ms_str) = match ts.rsplit_once('.') {
+        Some((a, b)) => (a, b),
+        None => (ts.as_str(), "0"),
+    };
+    let nums: Vec<f32> = hms.split(':').filter_map(|p| p.parse().ok()).collect();
+    let (h, m, s) = match nums.as_slice() {
+        [h, m, s] => (*h, *m, *s),
+        [m, s] => (0.0, *m, *s),
+        _ => return 0.0,
+    };
+    let ms_digits: String = ms_str.chars().take(3).collect();
+    let ms_val: f32 = ms_digits.parse().unwrap_or(0.0);
+    let ms = match ms_digits.len() {
+        1 => ms_val * 100.0,
+        2 => ms_val * 10.0,
+        _ => ms_val,
+    };
     h * 3600.0 + m * 60.0 + s + ms / 1000.0
 }
 
@@ -2420,5 +2444,18 @@ mod tests {
         }
         assert_eq!(&text[char_to_byte(&text, spans[0].0)..char_to_byte(&text, spans[0].1)], "你");
         assert_eq!(&text[char_to_byte(&text, spans[c1.chars().count()].0)..char_to_byte(&text, spans[c1.chars().count()].1)], "這");
+    }
+
+    #[test]
+    fn parse_srt_handles_bom_and_preserves_cue_timestamps() {
+        let raw = "\u{feff}1\r\n00:00:04,320 --> 00:00:10,5\r\n第一句字幕\r\n\r\n2\r\n00:00:10,480 --> 00:00:12,05\r\n第二句字幕\r\n";
+        let (captions, _words, _lang) = parse_srt(raw);
+        assert_eq!(captions.len(), 2);
+        assert!((captions[0].start - 4.32).abs() < 1e-3);
+        assert!((captions[0].end - 10.5).abs() < 1e-3);
+        assert_eq!(captions[0].text, "第一句字幕");
+        assert!((captions[1].start - 10.48).abs() < 1e-3);
+        assert!((captions[1].end - 12.05).abs() < 1e-3);
+        assert_eq!(captions[1].text, "第二句字幕");
     }
 }

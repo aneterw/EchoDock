@@ -90,6 +90,11 @@ pub struct TtsTranslations {
     pub generating_voiceover: String,
     pub voiceover_exported: String,
     pub voiceover_export_failed: String,
+    pub voiceover_exported_msg: String,
+    pub voiceover_exported_title: String,
+    pub edge_tts_available: String,
+    pub edge_tts_unavailable: String,
+    pub edge_tts_generating: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -318,6 +323,11 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "generating_voiceover" => Some(trans.tts.generating_voiceover.clone()),
             "voiceover_exported" => Some(trans.tts.voiceover_exported.clone()),
             "voiceover_export_failed" => Some(trans.tts.voiceover_export_failed.clone()),
+            "voiceover_exported_msg" => Some(trans.tts.voiceover_exported_msg.clone()),
+            "voiceover_exported_title" => Some(trans.tts.voiceover_exported_title.clone()),
+            "edge_tts_available" => Some(trans.tts.edge_tts_available.clone()),
+            "edge_tts_unavailable" => Some(trans.tts.edge_tts_unavailable.clone()),
+            "edge_tts_generating" => Some(trans.tts.edge_tts_generating.clone()),
             _ => None,
         },
         "playback" => match field {
