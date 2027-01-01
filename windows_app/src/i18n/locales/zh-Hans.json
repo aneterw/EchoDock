@@ -55,7 +55,8 @@
     "export_voiceover_filter": "WAV 音频 (*.wav)",
     "generating_voiceover": "正在生成配音音频…",
     "voiceover_exported": "配音音频已导出：",
-    "voiceover_export_failed": "导出配音失败："
+    "voiceover_export_failed": "导出配音失败：",
+    "voiceover_exported_msg": "配音音檔已成功匯出到："
   },
   "playback": {
     "heading": "回放：",

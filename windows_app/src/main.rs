@@ -273,6 +273,8 @@ struct App {
     update_dismissed: bool,
     /// 升級下載狀態訊息
     update_status: Option<String>,
+    /// 語音配音匯出完成提示
+    voiceover_export_done: Option<String>,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -584,6 +586,7 @@ impl App {
             confirm_update: false,
             update_dismissed: false,
             update_status: None,
+            voiceover_export_done: None,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
@@ -1307,6 +1310,30 @@ impl eframe::App for App {
             }
         }
 
+        // 語音配音匯出完成提示
+        if let Some(path) = self.voiceover_export_done.take() {
+            let mut open = true;
+            egui::Window::new(i18n::t("tts.voiceover_exported"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(i18n::t("tts.voiceover_exported_msg"));
+                    ui.add_space(8.0);
+                    ui.label(path);
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(i18n::t("common.ok")).clicked() {
+                                // 窗口會自動關閉，因為 open 會在下一幀被設為 false
+                            }
+                        });
+                    });
+                });
+            // 手動關閉窗口（egui 會在下一幀檢查 open）
+        }
+
         let active = self.is_recording
             || self.player.is_playing()
             || self.reading.is_some()
@@ -1415,7 +1442,10 @@ impl App {
             tts::export_wav(&text, self.voice_choice.as_deref(), &path)
         };
         match result {
-            Ok(()) => self.status = format!("{} {}", i18n::t("tts.voiceover_exported"), path.display()),
+            Ok(()) => {
+                self.status = format!("{} {}", i18n::t("tts.voiceover_exported"), path.display());
+                self.voiceover_export_done = Some(path.to_string_lossy().to_string());
+            }
             Err(e) => self.status = format!("{} {}", i18n::t("tts.voiceover_export_failed"), e),
         }
     }
@@ -1728,31 +1758,58 @@ fn parse_srt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
     let mut words = Vec::new();
     let mut lang = None;
     
-    for block in content.split("\n\n") {
-        let lines: Vec<&str> = block.lines().collect();
-        if lines.len() < 3 {
-            continue;
-        }
-        // 檢查是否為標題行
-        if lines[0].starts_with("# EchoDock") {
-            continue;
-        }
-        if lines[0].starts_with("語言：") || lines[0].starts_with("Language:") {
-            lang = Some(lines[0].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+    // 先按行分割，再按 SRT 區塊解析（更穩健：支援無尾隨空行、不同換行符）
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        
+        // 跳過空行
+        if line.is_empty() {
+            i += 1;
             continue;
         }
         
-        // 解析時間碼行
-        if let Some(time_line) = lines.get(1) {
-            if let Some((start_str, end_str)) = time_line.split_once(" --> ") {
-                let start = parse_timestamp(start_str.trim());
-                let end = parse_timestamp(end_str.trim());
-                let text = lines[2..].join("\n");
+        // 跳過標題行
+        if lines[i].starts_with("# EchoDock") {
+            i += 1;
+            continue;
+        }
+        if lines[i].starts_with("語言：") || lines[i].starts_with("Language:") {
+            lang = Some(lines[i].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+            i += 1;
+            continue;
+        }
+        
+        // 序號行（可選，直接跳過）
+        if lines[i].chars().all(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        
+        // 時間碼行
+        if i < lines.len() {
+            if let Some(time_line) = lines[i].split_once(" --> ") {
+                let start = parse_timestamp(time_line.0.trim());
+                let end = parse_timestamp(time_line.1.trim());
+                
+                // 收集文字行（直到空行或結束）
+                let mut text_lines = Vec::new();
+                i += 1;
+                while i < lines.len() && !lines[i].trim().is_empty() {
+                    text_lines.push(lines[i]);
+                    i += 1;
+                }
+                
+                let text = text_lines.join("\n");
                 if !text.trim().is_empty() {
                     captions.push(Caption { start, end, text: text.clone() });
                     words.extend(timed_char_words(&text, start, end));
                 }
+            } else {
+                i += 1;
             }
+        } else {
+            i += 1;
         }
     }
     (captions, words, lang)
@@ -1764,29 +1821,48 @@ fn parse_vtt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
     let mut words = Vec::new();
     let mut lang = None;
     
-    for block in content.split("\n\n") {
-        let lines: Vec<&str> = block.lines().collect();
-        if lines.is_empty() || lines[0] == "WEBVTT" {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        
+        if line.is_empty() {
+            i += 1;
             continue;
         }
-        if lines[0].starts_with("# EchoDock") {
+        if line == "WEBVTT" {
+            i += 1;
             continue;
         }
-        if lines[0].starts_with("語言：") || lines[0].starts_with("Language:") {
-            lang = Some(lines[0].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+        if lines[i].starts_with("# EchoDock") {
+            i += 1;
+            continue;
+        }
+        if lines[i].starts_with("語言：") || lines[i].starts_with("Language:") {
+            lang = Some(lines[i].split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+            i += 1;
             continue;
         }
         
-        if let Some(time_line) = lines.get(0) {
-            if let Some((start_str, end_str)) = time_line.split_once(" --> ") {
-                let start = parse_timestamp(start_str.trim());
-                let end = parse_timestamp(end_str.trim());
-                let text = lines[1..].join("\n");
-                if !text.trim().is_empty() {
-                    captions.push(Caption { start, end, text: text.clone() });
-                    words.extend(timed_char_words(&text, start, end));
-                }
+        // 時間碼行
+        if let Some((start_str, end_str)) = lines[i].split_once(" --> ") {
+            let start = parse_timestamp(start_str.trim());
+            let end = parse_timestamp(end_str.trim());
+            
+            let mut text_lines = Vec::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                text_lines.push(lines[i]);
+                i += 1;
             }
+            
+            let text = text_lines.join("\n");
+            if !text.trim().is_empty() {
+                captions.push(Caption { start, end, text: text.clone() });
+                words.extend(timed_char_words(&text, start, end));
+            }
+        } else {
+            i += 1;
         }
     }
     (captions, words, lang)
