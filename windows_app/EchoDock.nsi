@@ -6,7 +6,7 @@
 !define SRC_EXE "L:\Projects\EchoDock\dist\EchoDock\EchoDock.exe"
 !define SRC_MODELS "L:\Projects\EchoDock\dist\EchoDock\models"
 !define SRC_LICENSE "L:\Projects\EchoDock\LICENSE.md"
-!define OUT_FILE "L:\Projects\EchoDock\dist\EchoDock-0.5.2-setup.exe"
+!define OUT_FILE "L:\Projects\EchoDock\dist\EchoDock-0.5.3-setup.exe"
 
 Unicode true
 !define MUI_ICON "L:\Projects\EchoDock\assets\EchoDock.ico"
@@ -45,8 +45,11 @@ LangString SEC_STARTMENU ${LANG_TRADCHINESE} "建立開始功能表捷徑"
 
 Function .onInit
   !insertmacro MUI_LANGDLL_DISPLAY
-  ${IfNot} ${FileExists} "$INSTDIR\EchoDock.exe"
-    StrCpy $INSTDIR "$PROGRAMFILES64\${APP_NAME}"
+  ${If} ${Silent}
+    nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /IM EchoDock.exe /F'
+    Pop $0
+    Pop $1
+    Sleep 500
   ${EndIf}
 FunctionEnd
 

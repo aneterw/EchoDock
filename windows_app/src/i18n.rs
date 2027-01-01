@@ -11,6 +11,7 @@ pub struct Translations {
     pub app: AppTranslations,
     pub toolbar: ToolbarTranslations,
     pub transcript: TranscriptTranslations,
+    pub update: UpdateTranslations,
     pub tts: TtsTranslations,
     pub playback: PlaybackTranslations,
     pub eula: EulaTranslations,
@@ -65,6 +66,14 @@ pub struct TranscriptTranslations {
     pub import_vtt: String,
     pub export_title_prefix: String,
     pub export_lang_label: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct UpdateTranslations {
+    pub badge: String,
+    pub confirm: String,
+    pub downloading: String,
+    pub failed: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -284,6 +293,13 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "import_vtt" => Some(trans.transcript.import_vtt.clone()),
             "export_title_prefix" => Some(trans.transcript.export_title_prefix.clone()),
             "export_lang_label" => Some(trans.transcript.export_lang_label.clone()),
+            _ => None,
+        },
+        "update" => match field {
+            "badge" => Some(trans.update.badge.clone()),
+            "confirm" => Some(trans.update.confirm.clone()),
+            "downloading" => Some(trans.update.downloading.clone()),
+            "failed" => Some(trans.update.failed.clone()),
             _ => None,
         },
         "tts" => match field {

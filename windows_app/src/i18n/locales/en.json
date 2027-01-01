@@ -37,6 +37,12 @@
     "export_title_prefix": "# EchoDock Meeting Transcript",
     "export_lang_label": "Language:"
   },
+  "update": {
+    "badge": "Upgrade to v{}",
+    "confirm": "Do you want to upgrade to the latest version?",
+    "downloading": "Downloading the latest version...",
+    "failed": "Upgrade failed:"
+  },
   "tts": {
     "heading": "Read Aloud:",
     "stop_button": "⏹ Stop Reading",

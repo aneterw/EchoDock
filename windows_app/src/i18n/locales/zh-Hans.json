@@ -37,6 +37,12 @@
     "export_title_prefix": "# EchoDock 会议逐字稿",
     "export_lang_label": "语言："
   },
+  "update": {
+    "badge": "升级至 v{}",
+    "confirm": "是否要升级到最新版本？",
+    "downloading": "正在下载最新版本…",
+    "failed": "升级失败："
+  },
   "tts": {
     "heading": "朗读：",
     "stop_button": "⏹ 停止朗读",

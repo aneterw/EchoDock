@@ -14,6 +14,7 @@ mod fonts;
 mod i18n;
 mod playback;
 mod tts;
+mod updater;
 mod worker;
 
 const TRANSCRIPT_FAMILY: &str = "transcript";
@@ -34,6 +35,7 @@ struct Settings {
     voice_id: Option<String>,
     eula_accepted: bool,
     language: Option<String>,
+    github_token: Option<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -69,6 +71,7 @@ fn load_settings_from(path: &std::path::Path) -> Settings {
             .get("language")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        github_token: None,
     }
 }
 
@@ -83,12 +86,18 @@ fn write_settings(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let existing_token = std::fs::read_to_string(path).ok().and_then(|text| {
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("github_token").and_then(|t| t.as_str()).map(str::to_string))
+    });
     let value = serde_json::json!({
         "font_family": font_family,
         "font_size": font_size,
         "voice_id": voice_id,
         "eula_accepted": eula_accepted,
         "language": language,
+        "github_token": existing_token,
     });
     std::fs::write(path, value.to_string())
 }
@@ -252,6 +261,18 @@ struct App {
     scroll_bottom: bool,
     /// 逐字稿捲動位置（用於拖曳選取文字到視窗邊緣時自動捲動）
     scroll_offset: f32,
+
+    /// 背景檢查新版本的結果通道
+    update_tx: mpsc::Sender<Result<Option<updater::UpdateInfo>, String>>,
+    update_rx: mpsc::Receiver<Result<Option<updater::UpdateInfo>, String>>,
+    /// 可用的新版本資訊
+    update_info: Option<updater::UpdateInfo>,
+    /// 是否顯示升級確認對話框
+    confirm_update: bool,
+    /// 使用者已取消本次升級提示
+    update_dismissed: bool,
+    /// 升級下載狀態訊息
+    update_status: Option<String>,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -515,6 +536,7 @@ impl App {
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
 
         // 模型資料夾：執行檔同層的 models/
         let models_dir = std::env::current_exe()
@@ -556,11 +578,21 @@ impl App {
             models_dir,
             scroll_bottom: false,
             scroll_offset: 0.0,
+            update_tx: update_tx.clone(),
+            update_rx,
+            update_info: None,
+            confirm_update: false,
+            update_dismissed: false,
+            update_status: None,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
         let handle = worker::start_worker(cmd_rx, evt_tx, app.models_dir.clone());
         app.worker = Some(handle);
+
+        thread::spawn(move || {
+            let _ = update_tx.send(updater::check_latest());
+        });
 
         app
     }
@@ -571,6 +603,30 @@ impl eframe::App for App {
         if !self.eula_accepted {
             self.show_eula(ctx);
             return;
+        }
+        while let Ok(res) = self.update_rx.try_recv() {
+            match res {
+                Ok(Some(info)) => {
+                    if !self.update_dismissed {
+                        self.update_info = Some(info);
+                    }
+                }
+                Ok(None) => {
+                    if self.update_status.is_some() {
+                        self.save_settings();
+                        self.tts.shutdown();
+                        let _ = self.cmd_tx.send(Cmd::Quit);
+                        std::process::exit(0);
+                    }
+                }
+                Err(e) => {
+                    if self.update_status.is_some() {
+                        self.update_status = Some(format!("{} {}", i18n::t("update.failed"), e));
+                    } else {
+                        eprintln!("版本檢查失敗：{e}");
+                    }
+                }
+            }
         }
         // 排空所有 ASR 事件
         while let Ok(evt) = self.evt_rx.try_recv() {
@@ -732,8 +788,30 @@ impl eframe::App for App {
             });
         });
 
+        let mut upgrade_clicked = false;
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(i18n::t("transcript.heading"));
+            ui.horizontal(|ui| {
+                ui.heading(i18n::t("transcript.heading"));
+                ui.label(
+                    egui::RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                        .small()
+                        .weak(),
+                );
+                if let Some(info) = &self.update_info {
+                    let text = i18n::t("update.badge").replace("{}", &info.version);
+                    let badge = egui::Button::new(
+                        egui::RichText::new(text)
+                            .small()
+                            .color(egui::Color32::from_rgb(120, 200, 255)),
+                    );
+                    if ui.add(badge).clicked() {
+                        upgrade_clicked = true;
+                    }
+                }
+                if let Some(status) = &self.update_status {
+                    ui.label(egui::RichText::new(status).small().weak());
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 if ui.button(i18n::t("transcript.save_button")).clicked() {
                     self.export_transcript();
@@ -1186,6 +1264,48 @@ impl eframe::App for App {
             }
 
         });
+
+        if upgrade_clicked {
+            self.confirm_update = true;
+        }
+        if self.confirm_update {
+            let mut open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new("EchoDock")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(i18n::t("update.confirm"));
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n::t("common.ok")).clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button(i18n::t("common.cancel")).clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if confirmed || cancelled || !open {
+                self.confirm_update = false;
+            }
+            if cancelled {
+                self.update_dismissed = true;
+                self.update_info = None;
+            }
+            if confirmed {
+                if let Some(info) = self.update_info.clone() {
+                    self.update_status = Some(i18n::t("update.downloading"));
+                    let tx = self.update_tx.clone();
+                    thread::spawn(move || {
+                        let res = updater::download_and_launch(&info).map(|()| None);
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+        }
 
         let active = self.is_recording
             || self.player.is_playing()
