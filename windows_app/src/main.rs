@@ -1382,6 +1382,10 @@ impl App {
         }
     }
 
+    fn subtitle_duration_secs(&self) -> f32 {
+        self.captions.last().map(|c| c.end).unwrap_or(0.0)
+    }
+
     fn export_voiceover(&mut self) {
         let text = self.transcript_text();
         if text.trim().is_empty() {
@@ -1400,9 +1404,13 @@ impl App {
             path
         };
         self.status = i18n::t("tts.generating_voiceover");
-        let recording_duration = self.player.duration_secs();
-        let result = if recording_duration > 0.0 {
-            tts::export_wav_with_duration(&text, self.voice_choice.as_deref(), &path, recording_duration)
+        let target_duration = if self.player.is_loaded() {
+            self.player.duration_secs()
+        } else {
+            self.subtitle_duration_secs()
+        };
+        let result = if target_duration > 0.0 {
+            tts::export_wav_with_duration(&text, self.voice_choice.as_deref(), &path, target_duration)
         } else {
             tts::export_wav(&text, self.voice_choice.as_deref(), &path)
         };
@@ -1675,13 +1683,14 @@ fn format_timestamp(secs: f32, sep: char) -> String {
     let h = total_s / 3600;
     format!("{h:02}:{m:02}:{s:02}{sep}{ms:03}")
 }
-
 fn build_txt(lang: &str, captions: &[Caption]) -> String {
+
     let mut text = String::new();
     text.push_str(&format!("{} {}\n", i18n::t("transcript.export_title_prefix"), i18n::t("app.window_title")));
     text.push_str(&format!("{} {}\n\n", i18n::t("transcript.export_lang_label"), lang));
     for c in captions {
-        text.push_str(&format!("{}\n", c.text));
+        // 存儲時間戳作為註釋：[start->end] text
+        text.push_str(&format!("[{:.3}->{:.3}] {}\n", c.start, c.end, c.text));
     }
     text
 }
@@ -1802,6 +1811,23 @@ fn parse_txt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
             lang = Some(line.split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
             continue;
         }
+        // 支援 [start->end] text 格式
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some((time_part, text)) = rest.split_once(']') {
+                if let Some((start_str, end_str)) = time_part.split_once("->") {
+                    if let (Ok(start), Ok(end)) = (start_str.trim().parse::<f32>(), end_str.trim().parse::<f32>()) {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() {
+                            captions.push(Caption { start, end, text: text.clone() });
+                            words.extend(timed_char_words(&text, start, end));
+                            current_time = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // 兼容舊格式：純文字行，預估 5 秒
         if !line.is_empty() {
             let start = current_time;
             let end = current_time + 5.0; // 預估每行 5 秒
