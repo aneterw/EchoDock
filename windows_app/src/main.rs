@@ -336,6 +336,8 @@ struct App {
     summary_settings: ai_summary::SummarySettings,
     /// 背景摘要執行緒回傳的結果
     summary_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// 模型列表刷新結果
+    model_list_rx: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// 是否正在產生摘要
     summarizing: bool,
     /// 摘要結果顯示對話框
@@ -752,6 +754,7 @@ impl App {
             voiceover_rx: None,
             has_imported_cues: false,
             summary_rx: None,
+            model_list_rx: None,
             summarizing: false,
             summary_dialog_open: false,
             summary_result: None,
@@ -852,6 +855,23 @@ impl eframe::App for App {
         }
         if self.summarizing {
             self.status = i18n::t("summary.summarizing").to_string();
+        }
+        // 處理模型列表刷新結果
+        if let Some(rx) = &self.model_list_rx {
+            while let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(models) => {
+                        self.available_models = models;
+                        // 如果當前選的模型不在列表中，清空選擇
+                        if !self.available_models.contains(&self.summary_settings.model) {
+                            self.summary_settings.model.clear();
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("{} {}", i18n::t("summary.summarize_failed"), e);
+                    }
+                }
+            }
         }
         // 排空所有 ASR 事件
         while let Ok(evt) = self.evt_rx.try_recv() {
@@ -1248,22 +1268,39 @@ impl eframe::App for App {
                     let base_url = self.summary_settings.base_url.clone();
                     let api_key = self.summary_settings.api_key.clone();
                     let (tx, rx) = std::sync::mpsc::channel();
-                    self.summary_rx = Some(rx);
+                    self.model_list_rx = Some(rx);
                     thread::spawn(move || {
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
                             .unwrap();
                         let res = rt.block_on(ai_summary::fetch_available_models(&provider, &base_url, &api_key));
-                        let _ = tx.send(res.map(|models| models.join(", ")));
+                        let _ = tx.send(res);
                     });
                 }
                 ui.label(i18n::t("summary.model_label"));
-                let mut model = self.summary_settings.model.clone();
-                ui.add_enabled(!self.summarizing, egui::TextEdit::singleline(&mut model));
-                if model != self.summary_settings.model {
-                    self.summary_settings.model = model;
-                    self.save_settings();
+                
+                // Use ComboBox for model selection if we have available models
+                if !self.available_models.is_empty() {
+                    let mut model = self.summary_settings.model.clone();
+                    egui::ComboBox::from_id_salt("summary_model")
+                        .selected_text(if model.is_empty() { "選擇模型" } else { &model })
+                        .show_ui(ui, |ui| {
+                            for m in &self.available_models {
+                                ui.selectable_value(&mut model, m.clone(), m);
+                            }
+                        });
+                    if model != self.summary_settings.model {
+                        self.summary_settings.model = model;
+                        self.save_settings();
+                    }
+                } else {
+                    let mut model = self.summary_settings.model.clone();
+                    ui.add_enabled(!self.summarizing, egui::TextEdit::singleline(&mut model));
+                    if model != self.summary_settings.model {
+                        self.summary_settings.model = model;
+                        self.save_settings();
+                    }
                 }
                 ui.label(i18n::t("summary.temperature_label"));
                 let mut temp = self.summary_settings.temperature;
@@ -1283,18 +1320,22 @@ impl eframe::App for App {
                     .clicked()
                 {
                     let transcript = self.transcript_text();
-                    let settings = self.summary_settings.clone();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.summary_rx = Some(rx);
-                    self.summarizing = true;
-                    thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        let res = rt.block_on(ai_summary::summarize_text(&settings, &transcript));
-                        let _ = tx.send(res);
-                    });
+                    if transcript.trim().is_empty() {
+                        self.status = format!("{}：逐字稿為空", i18n::t("summary.summarize_failed"));
+                    } else {
+                        let settings = self.summary_settings.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.summary_rx = Some(rx);
+                        self.summarizing = true;
+                        thread::spawn(move || {
+                            // 使用安全包裝函數，確保所有錯誤都被捕獲
+                            let res = ai_summary::summarize_text_safe(&settings, &transcript);
+                            // 確保發送結果，即使發送失敗也記錄錯誤
+                            if let Err(send_err) = tx.send(res) {
+                                eprintln!("[ERROR] Failed to send summary result: {}", send_err);
+                            }
+                        });
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -1708,7 +1749,8 @@ impl eframe::App for App {
                 if let Some(fam) = &font_family {
                     font_id = egui::FontId::new(font_size, egui::FontFamily::Name(fam.as_str().into()));
                 }
-                let font_entries = self.font_entries.clone();
+                // Build font family list for ComboBox
+                let font_families: Vec<String> = self.font_entries.iter().map(|e| e.family.clone()).collect();
                 let summary_tts_playing = self.summary_tts_playing;
 
                 let mut dialog_open = self.summary_dialog_open;
@@ -1727,8 +1769,8 @@ impl eframe::App for App {
                             egui::ComboBox::from_id_salt("summary_font_family")
                                 .selected_text(current_family)
                                 .show_ui(ui, |ui| {
-                                    for entry in font_entries.iter() {
-                                        if ui.selectable_value(&mut self.summary_font_family, Some(entry.family.clone()), &entry.family).clicked() {
+                                    for fam in &font_families {
+                                        if ui.selectable_value(&mut self.summary_font_family, Some(fam.clone()), fam).clicked() {
                                             self.save_settings();
                                         }
                                     }
@@ -1771,9 +1813,9 @@ impl eframe::App for App {
 
                         ui.separator();
 
-                        // Summary text (editable) - with scroll
+                        // Summary text (editable) - with both horizontal and vertical scroll
                         let font_id_clone = font_id.clone();
-                        egui::ScrollArea::vertical()
+                        egui::ScrollArea::both()
                             .id_salt("summary_scroll")
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
