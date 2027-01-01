@@ -1400,7 +1400,13 @@ impl App {
             path
         };
         self.status = i18n::t("tts.generating_voiceover");
-        match tts::export_wav(&text, self.voice_choice.as_deref(), &path) {
+        let recording_duration = self.player.duration_secs();
+        let result = if recording_duration > 0.0 {
+            tts::export_wav_with_duration(&text, self.voice_choice.as_deref(), &path, recording_duration)
+        } else {
+            tts::export_wav(&text, self.voice_choice.as_deref(), &path)
+        };
+        match result {
             Ok(()) => self.status = format!("{} {}", i18n::t("tts.voiceover_exported"), path.display()),
             Err(e) => self.status = format!("{} {}", i18n::t("tts.voiceover_export_failed"), e),
         }

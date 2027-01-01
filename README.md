@@ -40,11 +40,11 @@ EchoDock 是以 Rust 撰寫的 Windows 桌面會議記錄應用：擷取麥克�
 
 ## ✦ 安裝
 
-1. 從 GitHub 的 **Releases** 下載 `EchoDock-0.5.3-setup.exe`（安裝包）並執行安裝。
+1. 從 GitHub 的 **Releases** 下載 `EchoDock-0.5.4-setup.exe`（安裝包）並執行安裝。
    - 安裝時會顯示**免責聲明與使用條款**，需同意後才能繼續。
    - 安裝程式介面依系統語言自動顯示繁體中文、簡體中文或英文（其他語系預設英文）。
    - 可選擇是否建立桌面與開始功能表捷徑。
-2. 或下載 `EchoDock-0.5.3.zip`（免安裝），解壓後執行 `EchoDock.exe`。
+2. 或下載 `EchoDock-0.5.4.zip`（免安裝），解壓後執行 `EchoDock.exe`。
 3. 首次啟動會再次顯示條款，同意後才進入主畫面。
 
 > 發佈包內的 `EchoDock.exe` 與同層的 `models/` 目錄不可分離；模型放在執行檔同層的 `models/` 才會被載入。
@@ -174,10 +174,10 @@ EchoDock is a Windows desktop meeting-transcription app written in Rust: it capt
 
 ## ✦ Installation
 
-1. Download `EchoDock-0.5.3-setup.exe` (installer) from GitHub **Releases**, and run it.
+1. Download `EchoDock-0.5.4-setup.exe` (installer) from GitHub **Releases**, and run it.
    - Setup shows a **disclaimer and terms of use** that you must accept to continue.
    - Installer UI follows system locale: Traditional Chinese, Simplified Chinese, or English (other languages default to English).
-2. Or download `EchoDock-0.5.3.zip` (portable), unzip, and run `EchoDock.exe`.
+2. Or download `EchoDock-0.5.4.zip` (portable), unzip, and run `EchoDock.exe`.
 3. On first launch the terms are shown again; the app proceeds only after you accept.
 
 > The `EchoDock.exe` in the release package must stay next to its `models/` folder; models are only loaded from `models/` in the same directory as the executable.

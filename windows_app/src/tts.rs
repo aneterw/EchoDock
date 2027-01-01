@@ -137,6 +137,25 @@ fn set_voice(voice: &ISpVoice, id: &str) -> Result<(), String> {
 
 /// 將文字以指定語音合成為 WAV 檔（使用 SAPI 檔案串流，16 kHz 16-bit 單聲道）
 pub fn export_wav(text: &str, voice_id: Option<&str>, path: &Path) -> Result<(), String> {
+    export_wav_internal(text, voice_id, path, None)
+}
+
+/// 將文字以指定語音合成為 WAV 檔，並調整語速使輸出時長接近目標時長
+pub fn export_wav_with_duration(
+    text: &str,
+    voice_id: Option<&str>,
+    path: &Path,
+    target_duration_secs: f32,
+) -> Result<(), String> {
+    export_wav_internal(text, voice_id, path, Some(target_duration_secs))
+}
+
+fn export_wav_internal(
+    text: &str,
+    voice_id: Option<&str>,
+    path: &Path,
+    target_duration_secs: Option<f32>,
+) -> Result<(), String> {
     let text = text.to_string();
     let voice_id = voice_id.map(str::to_string);
     let path = path.to_path_buf();
@@ -147,6 +166,61 @@ pub fn export_wav(text: &str, voice_id: Option<&str>, path: &Path) -> Result<(),
             set_voice(&voice, id)?;
         }
         unsafe {
+            let voice_clone = voice.clone();
+            let speech: ISpeechVoice = voice_clone
+                .cast()
+                .map_err(|e| format!("取得語音合成介面失敗：{e}"))?;
+
+            let mut rate_adjusted = false;
+
+            if let Some(target_duration) = target_duration_secs {
+                // 先以預設語速 (rate=0) 合成一次到暫存檔測量時長
+                let temp_dir = std::env::temp_dir();
+                let temp_path = temp_dir.join(format!("echodock_tts_measure_{}.wav", std::process::id()));
+
+                // 合成到暫存檔（使用單獨的 voice 實例）
+                {
+                    let _com2 = ComInit::new()?;
+                    let voice2 = create_voice()?;
+                    if let Some(id) = voice_id.as_deref() {
+                        set_voice(&voice2, id)?;
+                    }
+                    unsafe {
+                        let speech2: ISpeechVoice = voice2
+                            .cast()
+                            .map_err(|e| format!("取得語音合成介面失敗：{e}"))?;
+                        synthesize_to_file_unsafe(&speech2, &text, &temp_path, 0)?;
+                    }
+                }
+
+                // 讀取暫存檔大小計算實際時長
+                if let Ok(metadata) = std::fs::metadata(&temp_path) {
+                    let size = metadata.len() as f32;
+                    // WAV 標頭 44 bytes + 16kHz 16-bit mono = 32000 bytes/sec
+                    let audio_bytes = if size > 44.0 { size - 44.0 } else { 0.0 };
+                    let measured_duration = audio_bytes / 32000.0;
+
+                    if measured_duration > 0.0 {
+                        // 計算所需語速調整
+                        // SAPI rate 範圍 -10~10，0 為預設
+                        // 語速與時長大致成反比：rate 每增加 1，語速約增加 10%
+                        let ratio = measured_duration / target_duration;
+                        let rate = ((ratio - 1.0) * 10.0).round() as i32;
+                        let final_rate = rate.clamp(-10, 10);
+
+                        if final_rate != 0 {
+                            speech
+                                .SetRate(final_rate)
+                                .map_err(|e| format!("設定語速失敗：{e}"))?;
+                        }
+                    }
+                }
+
+                // 清理暫存檔
+                let _ = std::fs::remove_file(&temp_path);
+            }
+
+            // 正式合成輸出到檔案
             let stream: ISpeechFileStream = CoCreateInstance(&SpFileStream, None, CLSCTX_ALL)
                 .map_err(|e| format!("建立音訊檔串流失敗：{e}"))?;
             let fmt: ISpeechAudioFormat = CoCreateInstance(&SpAudioFormat, None, CLSCTX_ALL)
@@ -163,9 +237,6 @@ pub fn export_wav(text: &str, voice_id: Option<&str>, path: &Path) -> Result<(),
             let base: ISpeechBaseStream = stream
                 .cast()
                 .map_err(|e| format!("轉換音訊串流失敗：{e}"))?;
-            let speech: ISpeechVoice = voice
-                .cast()
-                .map_err(|e| format!("取得語音合成介面失敗：{e}"))?;
             speech
                 .putref_AudioOutputStream(&base)
                 .map_err(|e| format!("設定語音輸出串流失敗：{e}"))?;
@@ -176,11 +247,48 @@ pub fn export_wav(text: &str, voice_id: Option<&str>, path: &Path) -> Result<(),
             stream
                 .Close()
                 .map_err(|e| format!("關閉輸出檔失敗：{e}"))?;
+
+            // 如果調整過語速，恢復預設語速
+            let _ = speech.SetRate(0);
         }
         Ok(())
     })
     .join()
     .map_err(|_| "匯出執行緒異常結束".to_string())?
+}
+
+/// 將語音合成到指定檔案（指定語速，unsafe 版本供內部使用）
+unsafe fn synthesize_to_file_unsafe(speech: &ISpeechVoice, text: &str, path: &Path, rate: i32) -> Result<(), String> {
+    speech
+        .SetRate(rate)
+        .map_err(|e| format!("設定語速失敗：{e}"))?;
+    let stream: ISpeechFileStream = CoCreateInstance(&SpFileStream, None, CLSCTX_ALL)
+        .map_err(|e| format!("建立音訊檔串流失敗：{e}"))?;
+    let fmt: ISpeechAudioFormat = CoCreateInstance(&SpAudioFormat, None, CLSCTX_ALL)
+        .map_err(|e| format!("建立音訊格式失敗：{e}"))?;
+    fmt.SetType(SAFT16kHz16BitMono)
+        .map_err(|e| format!("設定音訊格式失敗：{e}"))?;
+    stream
+        .putref_Format(&fmt)
+        .map_err(|e| format!("設定串流格式失敗：{e}"))?;
+    let file = BSTR::from(path.to_string_lossy().as_ref());
+    stream
+        .Open(&file, SSFMCreateForWrite, windows::Win32::Foundation::VARIANT_BOOL(0))
+        .map_err(|e| format!("開啟輸出檔失敗：{e}"))?;
+    let base: ISpeechBaseStream = stream
+        .cast()
+        .map_err(|e| format!("轉換音訊串流失敗：{e}"))?;
+    speech
+        .putref_AudioOutputStream(&base)
+        .map_err(|e| format!("設定語音輸出串流失敗：{e}"))?;
+    let btext = BSTR::from(text);
+    speech
+        .Speak(&btext, SpeechVoiceSpeakFlags(0))
+        .map_err(|e| format!("語音合成失敗：{e}"))?;
+    stream
+        .Close()
+        .map_err(|e| format!("關閉輸出檔失敗：{e}"))?;
+    Ok(())
 }
 
 enum TtsCmd {
