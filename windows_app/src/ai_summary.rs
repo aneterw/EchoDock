@@ -56,8 +56,9 @@ struct ChatMessageResp {
     content: Option<String>,
 }
 
-/// 取得可用模型列表（呼叫 GET /v1/models）
+/// 取得可用模型列表
 pub async fn fetch_available_models(
+    provider: &str,
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>, String> {
@@ -66,7 +67,11 @@ pub async fn fetch_available_models(
         .build()
         .map_err(|e| format!("建立 HTTP Client 失敗：{e}"))?;
 
-    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let url = if provider == "ollama" {
+        format!("{}/api/tags", base_url.trim_end_matches('/'))
+    } else {
+        format!("{}/models", base_url.trim_end_matches('/'))
+    };
     let mut req = client.get(&url);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
@@ -98,7 +103,7 @@ pub async fn summarize_text(settings: &SummarySettings, transcript: &str) -> Res
         .build()
         .map_err(|e| format!("建立 HTTP Client 失敗：{e}"))?;
 
-    let url = format!("{}/v1/chat/completions", settings.base_url.trim_end_matches('/'));
+    let url = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
     let mut req = client.post(&url);
     if !settings.api_key.is_empty() {
         req = req.bearer_auth(&settings.api_key);

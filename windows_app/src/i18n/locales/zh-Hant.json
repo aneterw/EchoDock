@@ -201,6 +201,13 @@
     "summarize_done": "摘要產生完成",
     "summarize_failed": "摘要產生失敗：",
     "summary_title": "逐字稿摘要結果",
-    "copy_summary": "複製摘要"
+    "copy_summary": "複製摘要",
+    "export_summary": "匯出摘要 (MD)",
+    "speak_summary": "🔊 朗讀摘要",
+    "stop_speak_summary": "⏹ 停止朗讀",
+    "summary_font_label": "字體：",
+    "summary_font_size_label": "字級：",
+    "summary_export_dialog_title": "匯出摘要",
+    "summary_export_filter": "Markdown 檔案 (*.md)"
   }
 }

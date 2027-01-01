@@ -201,6 +201,13 @@
     "summarize_done": "Summary generated",
     "summarize_failed": "Summary generation failed:",
     "summary_title": "Transcript Summary Result",
-    "copy_summary": "Copy Summary"
+    "copy_summary": "Copy Summary",
+    "export_summary": "Export Summary (MD)",
+    "speak_summary": "🔊 Speak Summary",
+    "stop_speak_summary": "⏹ Stop Speaking",
+    "summary_font_label": "Font:",
+    "summary_font_size_label": "Size:",
+    "summary_export_dialog_title": "Export Summary",
+    "summary_export_filter": "Markdown File (*.md)"
   }
 }

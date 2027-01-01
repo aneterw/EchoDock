@@ -36,7 +36,7 @@ fn recordings_dir() -> PathBuf {
     base.join("EchoDock").join("recordings")
 }
 
-/// 使用者設定（字型、字級、朗讀語音、EULA 同意狀態、語言偏好）
+/// 使用者設定（字型、字級、朗讀語音、EULA 同意狀態、語言偏好、視窗大小、摘要對話框設定）
 #[derive(Default)]
 struct Settings {
     font_family: Option<String>,
@@ -47,6 +47,10 @@ struct Settings {
     language: Option<String>,
     github_token: Option<String>,
     pub summary_settings: ai_summary::SummarySettings,
+    window_width: Option<f32>,
+    window_height: Option<f32>,
+    summary_font_family: Option<String>,
+    summary_font_size: Option<f32>,
 }
 
 fn settings_path() -> PathBuf {
@@ -87,7 +91,20 @@ fn load_settings_from(path: &std::path::Path) -> Settings {
             .and_then(|x| x.as_str())
             .map(str::to_string),
         github_token: None,
-        summary_settings: ai_summary::SummarySettings::default(),
+        summary_settings: v
+            .get("summary_settings")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default(),
+        window_width: v.get("window_width").and_then(|x| x.as_f64()).map(|x| x as f32),
+        window_height: v.get("window_height").and_then(|x| x.as_f64()).map(|x| x as f32),
+        summary_font_family: v
+            .get("summary_font_family")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        summary_font_size: v
+            .get("summary_font_size")
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32),
     }
 }
 
@@ -100,6 +117,10 @@ fn write_settings(
     eula_accepted: bool,
     language: Option<String>,
     summary_settings: &ai_summary::SummarySettings,
+    window_width: Option<f32>,
+    window_height: Option<f32>,
+    summary_font_family: Option<String>,
+    summary_font_size: Option<f32>,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -118,6 +139,10 @@ fn write_settings(
         "language": language,
         "github_token": existing_token,
         "summary_settings": serde_json::to_value(summary_settings).unwrap_or_default(),
+        "window_width": window_width,
+        "window_height": window_height,
+        "summary_font_family": summary_font_family,
+        "summary_font_size": summary_font_size,
     });
     std::fs::write(path, value.to_string())
 }
@@ -316,6 +341,21 @@ struct App {
     /// 摘要結果顯示對話框
     summary_dialog_open: bool,
     summary_result: Option<String>,
+    /// 摘要對話框字型
+    summary_font_family: Option<String>,
+    /// 摘要對話框字級
+    summary_font_size: Option<f32>,
+    /// 視窗寬度/高度（用於記憶大小）
+    window_width: Option<f32>,
+    window_height: Option<f32>,
+    /// 可用模型列表（用於下拉選單）
+    available_models: Vec<String>,
+    /// 目前選擇的模型索引
+    selected_model_idx: Option<usize>,
+    /// 摘要匯出對話框
+    summary_export_dialog_open: bool,
+    /// 摘要朗讀狀態
+    summary_tts_playing: bool,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -715,6 +755,14 @@ impl App {
             summarizing: false,
             summary_dialog_open: false,
             summary_result: None,
+            summary_font_family: settings.summary_font_family.clone(),
+            summary_font_size: settings.summary_font_size,
+            window_width: settings.window_width,
+            window_height: settings.window_height,
+            available_models: Vec::new(),
+            selected_model_idx: None,
+            summary_export_dialog_open: false,
+            summary_tts_playing: false,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
@@ -1196,6 +1244,7 @@ impl eframe::App for App {
                     self.save_settings();
                 }
                 if ui.add_enabled(!self.summarizing, egui::Button::new(i18n::t("summary.refresh_models"))).clicked() {
+                    let provider = self.summary_settings.provider.clone();
                     let base_url = self.summary_settings.base_url.clone();
                     let api_key = self.summary_settings.api_key.clone();
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -1205,7 +1254,7 @@ impl eframe::App for App {
                             .enable_all()
                             .build()
                             .unwrap();
-                        let res = rt.block_on(ai_summary::fetch_available_models(&base_url, &api_key));
+                        let res = rt.block_on(ai_summary::fetch_available_models(&provider, &base_url, &api_key));
                         let _ = tx.send(res.map(|models| models.join(", ")));
                     });
                 }
@@ -1652,17 +1701,139 @@ impl eframe::App for App {
         // AI 摘要結果對話框
         if self.summary_dialog_open {
             if let Some(summary) = &self.summary_result {
-                let mut summary_clone = summary.clone();
-                egui::Window::new(i18n::t("summary.summary_title"))
-                    .open(&mut self.summary_dialog_open)
+                let summary_owned = summary.clone();
+                let font_size = self.summary_font_size.unwrap_or(22.0).clamp(12.0, 48.0);
+                let font_family = self.summary_font_family.clone();
+                let mut font_id = egui::FontId::new(font_size, egui::FontFamily::Monospace);
+                if let Some(fam) = &font_family {
+                    font_id = egui::FontId::new(font_size, egui::FontFamily::Name(fam.as_str().into()));
+                }
+                let font_entries = self.font_entries.clone();
+                let summary_tts_playing = self.summary_tts_playing;
+
+                let mut dialog_open = self.summary_dialog_open;
+                let mut summary_clone = summary_owned.clone();
+                let resp = egui::Window::new(i18n::t("summary.summary_title"))
+                    .open(&mut dialog_open)
+                    .default_size([800.0, 600.0])
+                    .min_size([600.0, 400.0])
+                    .resizable(true)
                     .show(ctx, |ui| {
-                        ui.add(egui::TextEdit::multiline(&mut summary_clone).desired_width(600.0));
+                        // Toolbar
+                        ui.horizontal(|ui| {
+                            // Font selector
+                            ui.label(i18n::t("summary.summary_font_label"));
+                            let current_family = font_family.as_deref().unwrap_or("");
+                            egui::ComboBox::from_id_salt("summary_font_family")
+                                .selected_text(current_family)
+                                .show_ui(ui, |ui| {
+                                    for entry in font_entries.iter() {
+                                        if ui.selectable_value(&mut self.summary_font_family, Some(entry.family.clone()), &entry.family).clicked() {
+                                            self.save_settings();
+                                        }
+                                    }
+                                    if ui.selectable_value(&mut self.summary_font_family, None, i18n::t("transcript.font_default")).clicked() {
+                                        self.save_settings();
+                                    }
+                                });
+
+                            ui.separator();
+
+                            // Font size
+                            ui.label(i18n::t("summary.summary_font_size_label"));
+                            let mut fs = font_size;
+                            if ui.add(egui::DragValue::new(&mut fs).speed(0.5).range(12.0..=48.0).suffix("pt")).changed() {
+                                self.summary_font_size = Some(fs);
+                                self.save_settings();
+                            }
+
+                            ui.separator();
+
+                            // Export MD
+                            if ui.button(i18n::t("summary.export_summary")).clicked() {
+                                self.summary_export_dialog_open = true;
+                            }
+
+                            ui.separator();
+
+                            // Speak/Stop
+                            if !summary_tts_playing {
+                                if ui.button(i18n::t("summary.speak_summary")).clicked() {
+                                    self.start_speaking_summary(summary_owned.clone());
+                                }
+                            } else {
+                                if ui.button(i18n::t("summary.stop_speak_summary")).clicked() {
+                                    self.tts.stop();
+                                    self.summary_tts_playing = false;
+                                }
+                            }
+                        });
+
+                        ui.separator();
+
+                        // Summary text (editable) - with scroll
+                        let font_id_clone = font_id.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("summary_scroll")
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut summary_clone)
+                                        .font(font_id_clone)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(30)
+                                );
+                            });
+
                         ui.horizontal(|ui| {
                             if ui.button(i18n::t("summary.copy_summary")).clicked() {
-                                ui.ctx().copy_text(summary.clone());
+                                ui.ctx().copy_text(summary_owned.clone());
                             }
                         });
                     });
+
+                // Update dialog open state
+                self.summary_dialog_open = dialog_open;
+
+                // Save window size when dialog closes
+                if let Some(inner) = resp {
+                    let rect = inner.response.rect;
+                    self.window_width = Some(rect.width());
+                    self.window_height = Some(rect.height());
+                }
+
+                // Export dialog
+                if self.summary_export_dialog_open {
+                    let mut export_open = true;
+                    egui::Window::new(i18n::t("summary.summary_export_dialog_title"))
+                        .resizable(false)
+                        .collapsible(false)
+                        .show(ctx, |ui| {
+                            ui.label("匯出為 Markdown 檔案");
+                            ui.add_space(8.0);
+                            if ui.button("選擇儲存位置並匯出").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Markdown", &["md"])
+                                    .set_file_name("EchoDock-Summary.md")
+                                    .save_file()
+                                {
+                                    let md_content = format!("# {}\n\n{}", i18n::t("summary.summary_title"), summary_owned);
+                                    if let Err(e) = std::fs::write(&path, md_content) {
+                                        eprintln!("匯出失敗: {}", e);
+                                    }
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button(i18n::t("common.cancel")).clicked() {
+                                        export_open = false;
+                                    }
+                                });
+                            });
+                        });
+                    self.summary_export_dialog_open = export_open;
+                }
             }
         }
 
@@ -1739,6 +1910,32 @@ impl App {
             self.highlight = Some((a, b));
             self.scroll_to_char = Some(a);
             self.playback_word = None;
+            self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
+        }
+    }
+
+    fn start_speaking_summary(&mut self, summary: String) {
+        if summary.trim().is_empty() {
+            return;
+        }
+        let sentences = split_sentences(&summary)
+            .into_iter()
+            .filter(|(_, b)| *b > 0)
+            .collect::<Vec<_>>();
+        if sentences.is_empty() {
+            return;
+        }
+        let (a, b) = sentences[0];
+        if let Some(s) = slice_chars(&summary, a, b) {
+            self.reading = Some(ReadingState {
+                sentences,
+                current: 0,
+                last_completed: self.tts.completed_count(),
+            });
+            self.highlight = Some((a, b));
+            self.scroll_to_char = Some(a);
+            self.playback_word = None;
+            self.summary_tts_playing = true;
             self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
         }
     }
@@ -1904,6 +2101,10 @@ impl App {
             self.eula_accepted,
             Some(self.lang.clone()),
             &self.summary_settings,
+            self.window_width,
+            self.window_height,
+            self.summary_font_family.clone(),
+            self.summary_font_size,
         ) {
             eprintln!("{} {}", i18n::t("settings.save_failed"), e);
         }
@@ -2510,6 +2711,11 @@ mod tests {
             26.0,
             Some("voice-abc".to_string()),
             true,
+            None,
+            &ai_summary::SummarySettings::default(),
+            None,
+            None,
+            None,
             None,
         )
         .unwrap();

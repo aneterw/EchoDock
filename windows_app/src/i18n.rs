@@ -247,6 +247,13 @@ pub struct SummaryTranslations {
     pub summarize_failed: String,
     pub summary_title: String,
     pub copy_summary: String,
+    pub export_summary: String,
+    pub speak_summary: String,
+    pub stop_speak_summary: String,
+    pub summary_font_label: String,
+    pub summary_font_size_label: String,
+    pub summary_export_dialog_title: String,
+    pub summary_export_filter: String,
 }
 
 static TRANSLATIONS: Lazy<RwLock<HashMap<String, Translations>>> = Lazy::new(|| {
@@ -495,6 +502,13 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "summarize_failed" => Some(trans.summary.summarize_failed.clone()),
             "summary_title" => Some(trans.summary.summary_title.clone()),
             "copy_summary" => Some(trans.summary.copy_summary.clone()),
+            "export_summary" => Some(trans.summary.export_summary.clone()),
+            "speak_summary" => Some(trans.summary.speak_summary.clone()),
+            "stop_speak_summary" => Some(trans.summary.stop_speak_summary.clone()),
+            "summary_font_label" => Some(trans.summary.summary_font_label.clone()),
+            "summary_font_size_label" => Some(trans.summary.summary_font_size_label.clone()),
+            "summary_export_dialog_title" => Some(trans.summary.summary_export_dialog_title.clone()),
+            "summary_export_filter" => Some(trans.summary.summary_export_filter.clone()),
             _ => None,
         },
         _ => None,

@@ -9,6 +9,7 @@ use windows::Win32::Globalization::{
 use windows::Win32::Graphics::DirectWrite::*;
 
 /// 一個可用字型家族：家族顯示名稱、字型檔路徑、字型檔內的 face index（TTC 用）
+#[derive(Clone)]
 pub struct FontEntry {
     pub family: String,
     pub path: PathBuf,
