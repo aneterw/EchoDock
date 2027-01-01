@@ -251,6 +251,12 @@ fn export_wav_internal(
             // 如果調整過語速，恢復預設語速
             let _ = speech.SetRate(0);
         }
+        
+        // 如果有目標時長，檢查並補齊靜音
+        if let Some(target_duration) = target_duration_secs {
+            append_silence_to_wav(&path, target_duration)?;
+        }
+        
         Ok(())
     })
     .join()
@@ -288,6 +294,60 @@ unsafe fn synthesize_to_file_unsafe(speech: &ISpeechVoice, text: &str, path: &Pa
     stream
         .Close()
         .map_err(|e| format!("關閉輸出檔失敗：{e}"))?;
+    Ok(())
+}
+
+/// 將靜音附加到 WAV 檔案末尾，使其達到目標時長
+fn append_silence_to_wav(path: &Path, target_duration_secs: f32) -> Result<(), String> {
+    use std::fs::{read, write};
+    
+    let mut data = read(path).map_err(|e| format!("讀取 WAV 失敗：{e}"))?;
+    
+    // 檢查 WAV 標頭
+    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err("不是有效的 WAV 檔".to_string());
+    }
+    
+    // 解析格式資訊
+    let channels = u16::from_le_bytes([data[22], data[23]]) as u64;
+    let sample_rate = u32::from_le_bytes([data[24], data[25], data[26], data[27]]) as u64;
+    let bits_per_sample = u16::from_le_bytes([data[34], data[35]]) as u64;
+    
+    // 目前音訊資料大小（不含標頭）
+    let data_offset = 44;
+    let current_audio_bytes = (data.len() - 44) as u64;
+    let bytes_per_sec = sample_rate * channels * (bits_per_sample / 8);
+    let current_duration = current_audio_bytes as f64 / bytes_per_sec as f64;
+    
+    if target_duration_secs <= current_duration as f32 {
+        // 已經夠長了，不需要加靜音
+        return Ok(());
+    }
+    
+    let target_samples = (target_duration_secs as f64 * sample_rate as f64).round() as u64;
+    let current_samples = (current_duration * sample_rate as f64).round() as u64;
+    
+    if target_duration_secs <= current_duration as f32 {
+        return Ok(());
+    }
+    
+    let silence_samples = target_samples.saturating_sub(
+        (current_duration as f64 * sample_rate as f64).round() as u64
+    );
+    let silence_bytes = (silence_samples * channels * (bits_per_sample / 8)) as usize;
+    
+    // 更新 WAV 標頭中的檔案大小和資料大小
+    let new_file_size = 36 + (data.len() - 44) as u64 + silence_bytes as u64;
+    let new_data_size = (data.len() - 44) as u64 + silence_bytes as u64;
+    
+    data[4..8].copy_from_slice(&(new_file_size as u32).to_le_bytes());
+    data[40..44].copy_from_slice(&(new_data_size as u32).to_le_bytes());
+    
+    // 附加靜音資料（零值）
+    let mut silence = vec![0u8; silence_bytes];
+    data.extend_from_slice(&silence);
+    
+    std::fs::write(path, &data).map_err(|e| format!("寫入 WAV 失敗：{e}"))?;
     Ok(())
 }
 

@@ -499,6 +499,82 @@ fn format_time(secs: f32) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+/// 清理文字：移除時間戳、特殊符號、多餘空白
+pub fn clean_text_for_tts(text: &str) -> String {
+    let mut cleaned = text.to_string();
+
+    // 移除 [start->end] 時間戳格式
+    cleaned = regex::Regex::new(r"\[\s*[\d.]+->[\d.]+\]\s*")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除 SRT/VTT 時間戳行 (00:00:00,000 --> 00:00:00,000)
+    cleaned = regex::Regex::new(r"(?m)^\s*\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}\s*$")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除 SRT 序號行 (純數字行)
+    cleaned = regex::Regex::new(r"(?m)^\s*\d+\s*$")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除 WEBVTT 標頭
+    cleaned = cleaned.replace("WEBVTT", "");
+
+    // 移除 HTML/SSML 標籤
+    cleaned = regex::Regex::new(r"<[^>]+>")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除多餘空白行，合併多餘空白
+    cleaned = regex::Regex::new(r"\n\s*\n")
+        .unwrap()
+        .replace_all(&cleaned, "\n")
+        .to_string();
+    cleaned = regex::Regex::new(r"[ \t]+")
+        .unwrap()
+        .replace_all(&cleaned, " ")
+        .to_string();
+
+    cleaned.trim().to_string()
+}
+
+/// 將文字分段，每段不超過 max_chars 字元，盡量在句號處斷開
+pub fn split_text_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+
+    while start < chars.len() {
+        let end = (start + max_chars).min(chars.len());
+        let mut chunk_end = end;
+
+        if end < chars.len() {
+            // 向前找最近的斷句符號
+            for i in (start..end).rev() {
+                if matches!(chars[i], '。' | '？' | '！' | '!' | '?' | '.' | '\n' | '；' | ';') {
+                    chunk_end = i + 1;
+                    break;
+                }
+            }
+        }
+
+        let chunk: String = chars[start..chunk_end].iter().collect();
+        chunks.push(chunk);
+        start = chunk_end;
+    }
+
+    chunks
+}
+
 /// 從 TextEdit 的游標範圍取出選取的文字（egui 的索引是字元數）
 fn selected_text(text: &str, range: egui::text::CursorRange) -> Option<String> {
     let a = range
@@ -999,6 +1075,19 @@ impl eframe::App for App {
                         self.highlight = None;
                     }
                 }
+                if ui.button(i18n::t("playback.import_audio")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("WAV Audio", &["wav"])
+                        .pick_file()
+                    {
+                        if let Err(e) = self.player.load(&path) {
+                            self.status = format!("{} {}", i18n::t("playback.load_failed"), e);
+                        } else {
+                            self.rec_path = Some(path.clone());
+                            self.status = format!("{} {}", i18n::t("playback.loaded"), path.display());
+                        }
+                    }
+                }
                 ui.label(format!(
                     "{} / {}",
                     format_time(self.player.position_secs()),
@@ -1326,7 +1415,7 @@ impl eframe::App for App {
         }
         if let Some(path) = &self.voiceover_export_path {
             if self.voiceover_export_dialog_open {
-                egui::Window::new(i18n::t("tts.voiceover_exported"))
+                egui::Window::new(i18n::t("tts.voiceover_exported_title"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1450,14 +1539,23 @@ impl App {
         } else {
             path
         };
-        self.status = i18n::t("tts.generating_voiceover");
+        let use_edge_tts = Self::is_edge_tts_available();
+        if use_edge_tts {
+            self.status = i18n::t("tts.edge_tts_generating");
+        } else {
+            self.status = i18n::t("tts.generating_voiceover");
+        }
         let target_duration = if self.player.is_loaded() {
             self.player.duration_secs()
         } else {
             self.subtitle_duration_secs()
         };
         let result = if target_duration > 0.0 {
-            tts::export_wav_with_duration(&text, self.voice_choice.as_deref(), &path, target_duration)
+            if use_edge_tts {
+                Self::edge_tts_synthesize_blocking(&text, "zh-CN-YunxiNeural", &path)
+            } else {
+                tts::export_wav_with_duration(&text, self.voice_choice.as_deref(), &path, target_duration)
+            }
         } else {
             tts::export_wav(&text, self.voice_choice.as_deref(), &path)
         };
@@ -1468,6 +1566,117 @@ impl App {
             }
             Err(e) => self.status = format!("{} {}", i18n::t("tts.voiceover_export_failed"), e),
         }
+    }
+    
+    /// 檢查 Edge TTS 是否可用（檢查 edge-tts 命令是否存在）
+    fn is_edge_tts_available() -> bool {
+        std::process::Command::new("edge-tts")
+            .arg("--help")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Edge TTS 同步合成（阻塞版本，供主執行緒呼叫）
+    fn edge_tts_synthesize_blocking(
+        text: &str,
+        voice: &str,
+        output_path: &std::path::Path,
+    ) -> Result<(), String> {
+        // 1. 清理文字
+        let cleaned = clean_text_for_tts(text);
+        if cleaned.trim().is_empty() {
+            return Err("清理後文字為空".to_string());
+        }
+
+        // 2. 分段（每段最多 950 字）
+        let chunks = split_text_into_chunks(&cleaned, 950);
+        println!("分為 {} 段進行合成", chunks.len());
+
+        // 3. 建立臨時目錄
+        let temp_dir = std::env::temp_dir().join(format!("echodock_edge_tts_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).map_err(|e| format!("建立暫存目錄失敗：{e}"))?;
+
+        // 3. 逐段合成
+        let mut chunk_paths = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let chunk_path = std::env::temp_dir().join(format!("echodock_chunk_{}_{}.wav", std::process::id(), i));
+            Self::synthesize_chunk_static(chunk, "zh-CN-YunxiNeural", &chunk_path)?;
+            println!("已完成第 {}/{} 段", i + 1, chunks.len());
+            chunk_paths.push(chunk_path);
+        }
+
+        // 4. 合併音訊
+        let paths_ref: Vec<&std::path::Path> = chunk_paths.iter().map(|p| p.as_path()).collect();
+        Self::merge_wav_files_static(&chunk_paths.iter().map(|p| p.as_path()).collect::<Vec<_>>(), output_path)?;
+
+        // 5. 清理暫存檔
+        for path in chunk_paths {
+            let _ = std::fs::remove_file(path);
+        }
+
+        Ok(())
+    }
+
+    /// Edge TTS 合成單段文字（呼叫 edge-tts 命令列工具）
+    fn synthesize_chunk_static(text: &str, voice: &str, output_path: &std::path::Path) -> Result<(), String> {
+        let output = std::process::Command::new("edge-tts")
+            .args([
+                "--text", text,
+                "--voice", voice,
+                "--write-media", output_path.to_str().ok_or("無效路徑")?,
+            ])
+            .output()
+            .map_err(|e| format!("執行 edge-tts 失敗：{e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("edge-tts 執行失敗：{stderr}"));
+        }
+        Ok(())
+    }
+
+    /// 合併多個 WAV 檔案
+    fn merge_wav_files_static(input_paths: &[&std::path::Path], output_path: &std::path::Path) -> Result<(), String> {
+        use std::fs;
+
+        if input_paths.is_empty() {
+            return Err("無輸入檔案".to_string());
+        }
+
+        // 讀取第一個檔案作為基準
+        let mut combined_data = fs::read(input_paths[0])
+            .map_err(|e| format!("讀取第一個檔案失敗：{e}"))?;
+
+        if combined_data.len() < 44 || &combined_data[0..4] != b"RIFF" || &combined_data[8..12] != b"WAVE" {
+            return Err("不是有效的 WAV 檔案".to_string());
+        }
+
+        // 合併剩餘檔案
+        for path in &input_paths[1..] {
+            let data = fs::read(path).map_err(|e| format!("讀取檔案失敗：{e}"))?;
+
+            if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+                return Err(format!("{:?} 不是有效的 WAV 檔案", path));
+            }
+
+            // 驗證格式一致（可選，這裡假設格式相同）
+            // 附加音訊資料（跳過 44 字節標頭）
+            combined_data.extend_from_slice(&data[44..]);
+        }
+
+        // 更新標頭
+        let new_file_size = 36 + (combined_data.len() - 44) as u32;
+        let new_data_size = (combined_data.len() - 44) as u32;
+
+        let mut result = combined_data.clone();
+        result[4..8].copy_from_slice(&new_file_size.to_le_bytes());
+        result[40..44].copy_from_slice(&(combined_data.len() as u32 - 44).to_le_bytes());
+
+        fs::write(output_path, &result)
+            .map_err(|e| format!("寫入合併檔案失敗：{e}"))?;
+
+        Ok(())
     }
 
     fn save_settings(&self) {

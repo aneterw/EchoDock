@@ -56,7 +56,11 @@
     "generating_voiceover": "正在產生配音音檔…",
     "voiceover_exported": "配音音檔已匯出：",
     "voiceover_export_failed": "匯出配音失敗：",
-    "voiceover_exported_msg": "配音音檔已成功匯出到："
+    "voiceover_exported_msg": "配音音檔已成功匯出到：",
+    "voiceover_exported_title": "配音匯出完成",
+    "edge_tts_available": "Edge TTS 可用",
+    "edge_tts_unavailable": "Edge TTS 不可用，使用 SAPI",
+    "edge_tts_generating": "正在生成配音 (Edge TTS)..."
   },
   "playback": {
     "heading": "回放：",
@@ -68,8 +72,24 @@
     "recording_label": "錄音：",
     "no_output_device": "找不到預設輸出裝置（喇叭）",
     "play_failed": "播放失敗：",
-    "not_loaded": "尚未載入錄音"
+    "not_loaded": "尚未載入錄音",
+    "import_audio": "匯入錄音音頻",
+    "loaded": "已載入：",
+    "load_failed": "載入失敗："
   },
+  "heading": "回放：",
+  "play_from_here": "從此處的字開始播放",
+  "play_button": "▶ 播放",
+  "pause_button": "⏸ 暫停",
+  "stop_button": "⏹ 停止",
+  "import_audio": "匯入錄音音頻",
+  "loaded": "已載入：",
+  "load_failed": "載入失敗：",
+  "time_format": "{} / {}",
+  "recording_label": "錄音：",
+  "no_output_device": "找不到預設輸出裝置（喇叭）",
+  "play_failed": "播放失敗：",
+  "not_loaded": "尚未載入錄音",
   "eula": {
     "title": "EchoDock 使用條款",
     "disagree_button": "不同意並結束",

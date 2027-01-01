@@ -56,7 +56,11 @@
     "generating_voiceover": "Generating voiceover...",
     "voiceover_exported": "Voiceover exported: ",
     "voiceover_export_failed": "Export voiceover failed: ",
-    "voiceover_exported_msg": "Voiceover audio exported to:"
+    "voiceover_exported_msg": "Voiceover audio exported to:",
+    "voiceover_exported_title": "Voiceover Export Complete",
+    "edge_tts_available": "Edge TTS Available",
+    "edge_tts_unavailable": "Edge TTS unavailable, using SAPI",
+    "edge_tts_generating": "Generating voiceover (Edge TTS)..."
   },
   "playback": {
     "heading": "Playback:",
@@ -68,8 +72,24 @@
     "recording_label": "Recording:",
     "no_output_device": "No default output device (speaker) found",
     "play_failed": "Playback failed: ",
-    "not_loaded": "No recording loaded"
+    "not_loaded": "No recording loaded",
+    "import_audio": "Import Recording Audio",
+    "loaded": "Loaded: ",
+    "load_failed": "Load failed: "
   },
+  "heading": "Playback:",
+  "play_from_here": "Play from here",
+  "play_button": "▶ Play",
+  "pause_button": "⏸ Pause",
+  "stop_button": "⏹ Stop",
+  "import_audio": "Import Recording Audio",
+  "loaded": "Loaded: ",
+  "load_failed": "Load failed: ",
+  "time_format": "{} / {}",
+  "recording_label": "Recording:",
+  "no_output_device": "No default output device (speaker) found",
+  "play_failed": "Playback failed: ",
+  "not_loaded": "No recording loaded",
   "eula": {
     "title": "EchoDock Terms of Use",
     "disagree_button": "Disagree and Exit",
