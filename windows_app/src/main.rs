@@ -1094,13 +1094,14 @@ impl eframe::App for App {
                     format_time(self.player.duration_secs())
                 ));
                 if let Some(p) = &self.rec_path {
-                    ui.label(format!(
-                        "{} {}",
-                        i18n::t("playback.recording_label"),
-                        p.file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    ));
+                    let filename = p.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| i18n::t("playback.unknown_file"));
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::t("playback.recording_label"));
+                        ui.label(egui::RichText::new(&filename).monospace().size(12.0))
+                            .on_hover_text(p.to_string_lossy().to_string());
+                    });
                 }
             });
             ui.separator();
@@ -1618,16 +1619,20 @@ impl App {
         Ok(())
     }
 
-    /// Edge TTS 合成單段文字（呼叫 edge-tts 命令列工具）
-    fn synthesize_chunk_static(text: &str, voice: &str, output_path: &std::path::Path) -> Result<(), String> {
-        let output = std::process::Command::new("edge-tts")
-            .args([
-                "--text", text,
-                "--voice", voice,
-                "--write-media", output_path.to_str().ok_or("無效路徑")?,
-            ])
-            .output()
-            .map_err(|e| format!("執行 edge-tts 失敗：{e}"))?;
+        /// Edge TTS 合成單段文字（呼叫 edge-tts 命令列工具，隱藏終端視窗）
+        fn synthesize_chunk_static(text: &str, voice: &str, output_path: &std::path::Path) -> Result<(), String> {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            
+            let output = std::process::Command::new("edge-tts")
+                .args([
+                    "--text", text,
+                    "--voice", voice,
+                    "--write-media", output_path.to_str().ok_or("無效路徑")?,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("執行 edge-tts 失敗：{e}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1636,7 +1641,7 @@ impl App {
         Ok(())
     }
 
-    /// 合併多個 WAV 檔案
+    /// 合併多個 WAV 檔案（假設所有檔案格式相同：16kHz, 16-bit, mono）
     fn merge_wav_files_static(input_paths: &[&std::path::Path], output_path: &std::path::Path) -> Result<(), String> {
         use std::fs;
 
@@ -1652,6 +1657,16 @@ impl App {
             return Err("不是有效的 WAV 檔案".to_string());
         }
 
+        // 解析第一個檔案的格式資訊
+        let channels = u16::from_le_bytes([combined_data[22], combined_data[23]]) as u32;
+        let sample_rate = u32::from_le_bytes([combined_data[24], combined_data[25], combined_data[26], combined_data[27]]);
+        let bits_per_sample = u16::from_le_bytes([combined_data[34], combined_data[35]]);
+
+        // 驗證是我們預期的格式：16kHz, 16-bit, mono
+        if sample_rate != 16000 || bits_per_sample != 16 {
+            return Err("不支援的 WAV 格式（需 16kHz, 16-bit）".to_string());
+        }
+
         // 合併剩餘檔案
         for path in &input_paths[1..] {
             let data = fs::read(path).map_err(|e| format!("讀取檔案失敗：{e}"))?;
@@ -1660,20 +1675,28 @@ impl App {
                 return Err(format!("{:?} 不是有效的 WAV 檔案", path));
             }
 
-            // 驗證格式一致（可選，這裡假設格式相同）
+            // 驗證格式一致
+            let ch = u16::from_le_bytes([data[22], data[23]]) as u32;
+            let sr = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+            let bps = u16::from_le_bytes([data[34], data[35]]);
+
+            if ch != 1 || sr != 16000 || bps != 16 {
+                return Err(format!("{:?} 格式不一致，需 16kHz 16-bit mono", path));
+            }
+
             // 附加音訊資料（跳過 44 字節標頭）
             combined_data.extend_from_slice(&data[44..]);
         }
 
-        // 更新標頭
+        // 更新標頭：檔案大小、資料大小
         let new_file_size = 36 + (combined_data.len() - 44) as u32;
         let new_data_size = (combined_data.len() - 44) as u32;
 
         let mut result = combined_data.clone();
-        result[4..8].copy_from_slice(&new_file_size.to_le_bytes());
-        result[40..44].copy_from_slice(&(combined_data.len() as u32 - 44).to_le_bytes());
+        result[4..8].copy_from_slice(&(combined_data.len() as u32 + 36 - 8).to_le_bytes()); // RIFF chunk size
+        result[40..44].copy_from_slice(&(combined_data.len() as u32 - 44).to_le_bytes()); // data chunk size
 
-        fs::write(output_path, &result)
+        fs::write(output_path, &combined_data)
             .map_err(|e| format!("寫入合併檔案失敗：{e}"))?;
 
         Ok(())
