@@ -104,6 +104,9 @@ pub struct PlaybackTranslations {
     pub no_output_device: String,
     pub play_failed: String,
     pub not_loaded: String,
+    pub import_audio: String,
+    pub loaded: String,
+    pub load_failed: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -328,6 +331,9 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "no_output_device" => Some(trans.playback.no_output_device.clone()),
             "play_failed" => Some(trans.playback.play_failed.clone()),
             "not_loaded" => Some(trans.playback.not_loaded.clone()),
+            "import_audio" => Some(trans.playback.import_audio.clone()),
+            "loaded" => Some(trans.playback.loaded.clone()),
+            "load_failed" => Some(trans.playback.load_failed.clone()),
             _ => None,
         },
         "eula" => match field {
