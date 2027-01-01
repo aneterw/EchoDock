@@ -184,5 +184,23 @@
     "speak_selection": "朗讀選取文字",
     "stats_chars": "字符：",
     "stats_words": "詞"
+  },
+  "summary": {
+    "heading": "逐字稿摘要",
+    "provider_label": "模型來源：",
+    "provider_ollama": "本地 Ollama",
+    "provider_openai": "OpenAI 相容 API",
+    "base_url_label": "Base URL：",
+    "api_key_label": "API Key：",
+    "model_label": "模型：",
+    "refresh_models": "刷新模型列表",
+    "temperature_label": "溫度：",
+    "max_tokens_label": "最大 Token：",
+    "summarize_button": "產生摘要",
+    "summarizing": "正在產生摘要…",
+    "summarize_done": "摘要產生完成",
+    "summarize_failed": "摘要產生失敗：",
+    "summary_title": "逐字稿摘要結果",
+    "copy_summary": "複製摘要"
   }
 }

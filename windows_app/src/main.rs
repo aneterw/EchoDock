@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod ai_summary;
 mod edge_tts;
 mod fonts;
 mod i18n;
@@ -45,6 +46,7 @@ struct Settings {
     eula_accepted: bool,
     language: Option<String>,
     github_token: Option<String>,
+    pub summary_settings: ai_summary::SummarySettings,
 }
 
 fn settings_path() -> PathBuf {
@@ -85,6 +87,7 @@ fn load_settings_from(path: &std::path::Path) -> Settings {
             .and_then(|x| x.as_str())
             .map(str::to_string),
         github_token: None,
+        summary_settings: ai_summary::SummarySettings::default(),
     }
 }
 
@@ -96,6 +99,7 @@ fn write_settings(
     tts_rate_percent: Option<i32>,
     eula_accepted: bool,
     language: Option<String>,
+    summary_settings: &ai_summary::SummarySettings,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -113,6 +117,7 @@ fn write_settings(
         "eula_accepted": eula_accepted,
         "language": language,
         "github_token": existing_token,
+        "summary_settings": serde_json::to_value(summary_settings).unwrap_or_default(),
     });
     std::fs::write(path, value.to_string())
 }
@@ -302,6 +307,15 @@ struct App {
     has_imported_cues: bool,
     /// 朗讀語速調整（-20~+20%）
     tts_rate_percent: Option<i32>,
+    /// AI 摘要設定
+    summary_settings: ai_summary::SummarySettings,
+    /// 背景摘要執行緒回傳的結果
+    summary_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// 是否正在產生摘要
+    summarizing: bool,
+    /// 摘要結果顯示對話框
+    summary_dialog_open: bool,
+    summary_result: Option<String>,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -673,6 +687,7 @@ impl App {
             voices,
             voice_choice,
             tts_rate_percent: settings.tts_rate_percent,
+            summary_settings: settings.summary_settings.clone(),
             tts: tts::Tts::spawn(),
             reading: None,
             highlight: None,
@@ -696,6 +711,10 @@ impl App {
             voiceover_export_should_close: false,
             voiceover_rx: None,
             has_imported_cues: false,
+            summary_rx: None,
+            summarizing: false,
+            summary_dialog_open: false,
+            summary_result: None,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
@@ -767,6 +786,24 @@ impl eframe::App for App {
         }
         if voiceover_finished {
             self.voiceover_rx = None;
+        }
+        // 排空 AI 摘要結果
+        if let Some(rx) = &self.summary_rx {
+            while let Ok(res) = rx.try_recv() {
+                self.summarizing = false;
+                match res {
+                    Ok(summary) => {
+                        self.summary_result = Some(summary);
+                        self.summary_dialog_open = true;
+                    }
+                    Err(e) => {
+                        self.status = format!("{} {}", i18n::t("summary.summarize_failed"), e);
+                    }
+                }
+            }
+        }
+        if self.summarizing {
+            self.status = i18n::t("summary.summarizing").to_string();
         }
         // 排空所有 ASR 事件
         while let Ok(evt) = self.evt_rx.try_recv() {
@@ -1126,6 +1163,89 @@ impl eframe::App for App {
                     .clicked()
                 {
                     self.export_voiceover();
+                }
+                ui.separator();
+                ui.label(i18n::t("summary.heading"));
+                let mut provider = self.summary_settings.provider.clone();
+                egui::ComboBox::from_id_salt("summary_provider")
+                    .selected_text(if provider == "ollama" {
+                        i18n::t("summary.provider_ollama")
+                    } else {
+                        i18n::t("summary.provider_openai")
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut provider, "ollama".to_string(), i18n::t("summary.provider_ollama"));
+                        ui.selectable_value(&mut provider, "openai_compatible".to_string(), i18n::t("summary.provider_openai"));
+                    });
+                if provider != self.summary_settings.provider {
+                    self.summary_settings.provider = provider;
+                    self.save_settings();
+                }
+                ui.label(i18n::t("summary.base_url_label"));
+                let mut base_url = self.summary_settings.base_url.clone();
+                let base_url_resp = ui.add_enabled(!self.summarizing, egui::TextEdit::singleline(&mut base_url));
+                if base_url_resp.changed() {
+                    self.summary_settings.base_url = base_url;
+                    self.save_settings();
+                }
+                ui.label(i18n::t("summary.api_key_label"));
+                let mut api_key = self.summary_settings.api_key.clone();
+                let api_key_resp = ui.add_enabled(!self.summarizing, egui::TextEdit::singleline(&mut api_key).password(true));
+                if api_key_resp.changed() {
+                    self.summary_settings.api_key = api_key;
+                    self.save_settings();
+                }
+                if ui.add_enabled(!self.summarizing, egui::Button::new(i18n::t("summary.refresh_models"))).clicked() {
+                    let base_url = self.summary_settings.base_url.clone();
+                    let api_key = self.summary_settings.api_key.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.summary_rx = Some(rx);
+                    thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let res = rt.block_on(ai_summary::fetch_available_models(&base_url, &api_key));
+                        let _ = tx.send(res.map(|models| models.join(", ")));
+                    });
+                }
+                ui.label(i18n::t("summary.model_label"));
+                let mut model = self.summary_settings.model.clone();
+                ui.add_enabled(!self.summarizing, egui::TextEdit::singleline(&mut model));
+                if model != self.summary_settings.model {
+                    self.summary_settings.model = model;
+                    self.save_settings();
+                }
+                ui.label(i18n::t("summary.temperature_label"));
+                let mut temp = self.summary_settings.temperature;
+                ui.add_enabled(!self.summarizing, egui::DragValue::new(&mut temp).speed(0.1).range(0.0..=2.0));
+                if temp != self.summary_settings.temperature {
+                    self.summary_settings.temperature = temp;
+                    self.save_settings();
+                }
+                ui.label(i18n::t("summary.max_tokens_label"));
+                let mut max_tokens = self.summary_settings.max_tokens;
+                ui.add_enabled(!self.summarizing, egui::DragValue::new(&mut max_tokens).speed(1).range(0..=4096));
+                if max_tokens != self.summary_settings.max_tokens {
+                    self.summary_settings.max_tokens = max_tokens;
+                    self.save_settings();
+                }
+                if ui.add_enabled(has_text && !self.summarizing, egui::Button::new(i18n::t("summary.summarize_button")))
+                    .clicked()
+                {
+                    let transcript = self.transcript_text();
+                    let settings = self.summary_settings.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.summary_rx = Some(rx);
+                    self.summarizing = true;
+                    thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let res = rt.block_on(ai_summary::summarize_text(&settings, &transcript));
+                        let _ = tx.send(res);
+                    });
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -1524,11 +1644,34 @@ impl eframe::App for App {
             self.voiceover_export_dialog_open = false;
         }
 
+        // 語音配音匯出完成提示
+        if let Some(path) = &self.voiceover_export_done {
+            // handled above
+        }
+
+        // AI 摘要結果對話框
+        if self.summary_dialog_open {
+            if let Some(summary) = &self.summary_result {
+                let mut summary_clone = summary.clone();
+                egui::Window::new(i18n::t("summary.summary_title"))
+                    .open(&mut self.summary_dialog_open)
+                    .show(ctx, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut summary_clone).desired_width(600.0));
+                        ui.horizontal(|ui| {
+                            if ui.button(i18n::t("summary.copy_summary")).clicked() {
+                                ui.ctx().copy_text(summary.clone());
+                            }
+                        });
+                    });
+            }
+        }
+
         let active = self.is_recording
             || self.player.is_playing()
             || self.reading.is_some()
             || self.tts.is_speaking()
-            || self.voiceover_rx.is_some();
+            || self.voiceover_rx.is_some()
+            || self.summary_rx.is_some();
         ctx.request_repaint_after(Duration::from_millis(if active { 40 } else { 200 }));
     }
 
@@ -1760,6 +1903,7 @@ impl App {
             self.tts_rate_percent,
             self.eula_accepted,
             Some(self.lang.clone()),
+            &self.summary_settings,
         ) {
             eprintln!("{} {}", i18n::t("settings.save_failed"), e);
         }

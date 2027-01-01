@@ -22,6 +22,7 @@ pub struct Translations {
     pub tts_engine: TtsEngineTranslations,
     pub fonts: FontsTranslations,
     pub common: CommonTranslations,
+    pub summary: SummaryTranslations,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -226,6 +227,26 @@ pub struct CommonTranslations {
     pub speak_selection: String,
     pub stats_chars: String,
     pub stats_words: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SummaryTranslations {
+    pub heading: String,
+    pub provider_label: String,
+    pub provider_ollama: String,
+    pub provider_openai: String,
+    pub base_url_label: String,
+    pub api_key_label: String,
+    pub model_label: String,
+    pub refresh_models: String,
+    pub temperature_label: String,
+    pub max_tokens_label: String,
+    pub summarize_button: String,
+    pub summarizing: String,
+    pub summarize_done: String,
+    pub summarize_failed: String,
+    pub summary_title: String,
+    pub copy_summary: String,
 }
 
 static TRANSLATIONS: Lazy<RwLock<HashMap<String, Translations>>> = Lazy::new(|| {
@@ -455,6 +476,25 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "speak_selection" => Some(trans.common.speak_selection.clone()),
             "stats_chars" => Some(trans.common.stats_chars.clone()),
             "stats_words" => Some(trans.common.stats_words.clone()),
+            _ => None,
+        },
+        "summary" => match field {
+            "heading" => Some(trans.summary.heading.clone()),
+            "provider_label" => Some(trans.summary.provider_label.clone()),
+            "provider_ollama" => Some(trans.summary.provider_ollama.clone()),
+            "provider_openai" => Some(trans.summary.provider_openai.clone()),
+            "base_url_label" => Some(trans.summary.base_url_label.clone()),
+            "api_key_label" => Some(trans.summary.api_key_label.clone()),
+            "model_label" => Some(trans.summary.model_label.clone()),
+            "refresh_models" => Some(trans.summary.refresh_models.clone()),
+            "temperature_label" => Some(trans.summary.temperature_label.clone()),
+            "max_tokens_label" => Some(trans.summary.max_tokens_label.clone()),
+            "summarize_button" => Some(trans.summary.summarize_button.clone()),
+            "summarizing" => Some(trans.summary.summarizing.clone()),
+            "summarize_done" => Some(trans.summary.summarize_done.clone()),
+            "summarize_failed" => Some(trans.summary.summarize_failed.clone()),
+            "summary_title" => Some(trans.summary.summary_title.clone()),
+            "copy_summary" => Some(trans.summary.copy_summary.clone()),
             _ => None,
         },
         _ => None,
