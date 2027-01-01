@@ -55,6 +55,7 @@ pub struct TranscriptTranslations {
     pub font_size_increase: String,
     pub simplified_to_traditional: String,
     pub traditional_to_simplified: String,
+    pub speak_from_here: String,
     pub live_label: String,
     pub export_txt: String,
     pub export_srt: String,
@@ -85,6 +86,7 @@ pub struct TtsTranslations {
 #[derive(Debug, Deserialize, Clone)]
 pub struct PlaybackTranslations {
     pub heading: String,
+    pub play_from_here: String,
     pub play_button: String,
     pub pause_button: String,
     pub stop_button: String,
@@ -271,6 +273,7 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "font_size_increase" => Some(trans.transcript.font_size_increase.clone()),
             "simplified_to_traditional" => Some(trans.transcript.simplified_to_traditional.clone()),
             "traditional_to_simplified" => Some(trans.transcript.traditional_to_simplified.clone()),
+            "speak_from_here" => Some(trans.transcript.speak_from_here.clone()),
             "live_label" => Some(trans.transcript.live_label.clone()),
             "export_txt" => Some(trans.transcript.export_txt.clone()),
             "export_srt" => Some(trans.transcript.export_srt.clone()),
@@ -300,6 +303,7 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
         },
         "playback" => match field {
             "heading" => Some(trans.playback.heading.clone()),
+            "play_from_here" => Some(trans.playback.play_from_here.clone()),
             "play_button" => Some(trans.playback.play_button.clone()),
             "pause_button" => Some(trans.playback.pause_button.clone()),
             "stop_button" => Some(trans.playback.stop_button.clone()),

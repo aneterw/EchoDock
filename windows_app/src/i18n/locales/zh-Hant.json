@@ -26,6 +26,7 @@
     "font_size_increase": "A+",
     "simplified_to_traditional": "簡→繁",
     "traditional_to_simplified": "繁→簡",
+    "speak_from_here": "從此處的字開始朗讀",
     "live_label": "即時（未定案）",
     "export_txt": "逐字稿文字 (*.txt)",
     "export_srt": "字幕 SRT (*.srt)",
@@ -52,6 +53,7 @@
   },
   "playback": {
     "heading": "回放：",
+    "play_from_here": "從此處的字開始播放",
     "play_button": "▶ 播放",
     "pause_button": "⏸ 暫停",
     "stop_button": "⏹ 停止",

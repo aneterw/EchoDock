@@ -10,7 +10,7 @@ use tinyasr::{Models, Options, Session, DEFAULT_BEAM, SAMPLE_RATE};
 
 use crate::{Cmd, Evt};
 
-const CHUNK_MS: usize = 320; // 每 320 ms 推送一次音訊
+const CHUNK_MS: usize = 160; // 每 160 ms 推送一次音訊
 
 /// 領域熱詞：提升專業術語、模型名稱、人名等的辨識率
 pub fn domain_hotwords() -> Vec<&'static str> {
@@ -267,10 +267,9 @@ fn run_session(
     evt_tx: &mpsc::Sender<Evt>,
 ) -> Result<(), String> {
     let mut opt = Options::default();
-    // 增加 beam 寬度以提升長文本辨識準確率（預設 4，調大到 8）
+    // 句末與最終結果用較寬 beam 提升準確率，即時更新用 greedy 降低延遲
     opt.beam = 8;
-    opt.low_cpu = false;
-    // 解碼實時因子：略微放寬，給全文重編碼更多時間
+    opt.low_cpu = true;
     opt.decode_rtf = 0.15;
 
     let mut session = Session::new(models, lang, opt)

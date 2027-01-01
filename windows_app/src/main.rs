@@ -239,8 +239,8 @@ struct App {
     highlight: Option<(usize, usize)>,
     /// 下一個要自動捲動到的字元索引
     scroll_to_char: Option<usize>,
-    /// 目前高亮的播放段落索引
-    playback_highlight: Option<usize>,
+    /// 目前高亮的播放單字索引
+    playback_word: Option<usize>,
     /// 錄音回放播放器
     player: playback::Player,
     /// 最近一次錄音檔路徑
@@ -278,6 +278,116 @@ fn char_to_byte(text: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(text.len())
+}
+
+fn append_word_len(cur: &mut usize, ends_nl: &mut bool, w: &tinyasr::Word) {
+    if w.text == "\n" || w.text == "\n\n" {
+        if *cur > 0 && !*ends_nl {
+            *cur += 1;
+            *ends_nl = true;
+        }
+    } else {
+        if *cur > 0 && !*ends_nl && !w.join {
+            *cur += 1;
+        }
+        *cur += w.text.chars().count();
+        *ends_nl = w.text.ends_with('\n');
+    }
+}
+
+/// 計算每個有時間資訊的單字在整份逐字稿中的字元範圍
+fn word_char_spans(captions: &[Caption], words: &[tinyasr::Word]) -> Vec<(usize, usize, f32, f32)> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut char_off = 0usize;
+    let mut wi = 0usize;
+    for c in captions {
+        let cap_len = c.text.chars().count();
+        let cap_begin = char_off;
+        let mut group_len = 0usize;
+        let mut ends_nl = false;
+        let mut used = 0usize;
+        while wi + used < words.len() {
+            let mut next_len = group_len;
+            let mut next_nl = ends_nl;
+            append_word_len(&mut next_len, &mut next_nl, &words[wi + used]);
+            if next_len > cap_len {
+                break;
+            }
+            group_len = next_len;
+            ends_nl = next_nl;
+            used += 1;
+            if group_len == cap_len {
+                break;
+            }
+        }
+        if used > 0 {
+            let scale = if group_len > 0 && group_len != cap_len {
+                cap_len as f32 / group_len as f32
+            } else {
+                1.0
+            };
+            let mut cur = 0usize;
+            let mut nl = false;
+            for k in 0..used {
+                let w = &words[wi + k];
+                let w_start = cur;
+                let lead_space = cur > 0 && !nl && !w.join;
+                append_word_len(&mut cur, &mut nl, w);
+                if w.text == "\n" || w.text == "\n\n" {
+                    continue;
+                }
+                let a = cap_begin
+                    + ((w_start.saturating_add(usize::from(lead_space)) as f32 * scale).round()
+                        as usize)
+                        .min(cap_len);
+                let b = cap_begin + ((cur as f32 * scale).round() as usize).min(cap_len);
+                if b > a {
+                    out.push((a, b, w.start, w.end));
+                }
+            }
+        }
+        char_off = cap_begin + cap_len + 1;
+        wi += used;
+    }
+    out
+}
+
+/// 將文字逐字元切成帶時間的 Word（匯入逐字稿沒有詞級時間時使用）
+fn timed_char_words(text: &str, start: f32, end: f32) -> Vec<tinyasr::Word> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len().max(1);
+    let dur = (end - start).max(0.0);
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '\n' {
+            let mut j = i;
+            while j < n && chars[j] == '\n' {
+                j += 1;
+            }
+            let s = start + dur * i as f32 / n as f32;
+            let e = start + dur * j as f32 / n as f32;
+            let tok: String = chars[i..j].iter().collect();
+            out.push(tinyasr::Word {
+                text: if j - i >= 2 { "\n\n".to_string() } else { tok },
+                start: s,
+                end: e,
+                join: true,
+            });
+            i = j;
+        } else {
+            let s = start + dur * i as f32 / n as f32;
+            let e = start + dur * (i + 1) as f32 / n as f32;
+            out.push(tinyasr::Word {
+                text: chars[i].to_string(),
+                start: s,
+                end: e,
+                join: true,
+            });
+            i += 1;
+        }
+    }
+    out
 }
 
 /// 將逐字稿切成句子（字元範圍），用於全文朗讀與高亮
@@ -439,7 +549,7 @@ impl App {
             reading: None,
             highlight: None,
             scroll_to_char: None,
-            playback_highlight: None,
+            playback_word: None,
             player: playback::Player::new(),
             rec_path: None,
             eula_accepted: settings.eula_accepted,
@@ -472,7 +582,12 @@ impl eframe::App for App {
                         self.status = s;
                     }
                 }
-                Evt::Partial(s) => self.partial = s,
+                Evt::Partial(s) => {
+                    self.partial = s;
+                    if !self.partial.is_empty() {
+                        self.scroll_bottom = true;
+                    }
+                }
                 Evt::Commit { text, start, end, words } => {
                     self.captions.push(Caption { start, end, text });
                     self.words.extend(words);
@@ -537,28 +652,30 @@ impl eframe::App for App {
                 }
             }
         }
-        // 錄音回放：依播放位置高亮目前段落
+        // 錄音回放：依播放位置逐字高亮
         if self.reading.is_none() {
             if self.player.is_playing() {
                 let pos = self.player.position_secs();
-                let mut char_pos = 0usize;
-                let mut found = None;
-                for (i, c) in self.captions.iter().enumerate() {
-                    let len = c.text.chars().count();
-                    if pos >= c.start && pos <= c.end.max(c.start + 0.2) {
-                        found = Some((i, char_pos, char_pos + len));
-                        break;
-                    }
-                    char_pos += len + 1;
+                let spans = word_char_spans(&self.captions, &self.words);
+                let mut found = spans
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, _, s, e))| pos >= *s && pos <= (*e).max(*s + 0.05));
+                if found.is_none() {
+                    found = spans
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, (_, _, s, _))| *s <= pos);
                 }
-                if let Some((i, a, b)) = found {
-                    if self.playback_highlight != Some(i) {
-                        self.playback_highlight = Some(i);
-                        self.highlight = Some((a, b));
-                        self.scroll_to_char = Some(a);
+                if let Some((i, (a, b, _, _))) = found {
+                    if self.playback_word != Some(i) {
+                        self.playback_word = Some(i);
+                        self.highlight = Some((*a, *b));
+                        self.scroll_to_char = Some(*a);
                     }
                 }
-            } else if self.playback_highlight.take().is_some() {
+            } else if self.playback_word.take().is_some() {
                 self.highlight = None;
             }
         }
@@ -788,8 +905,7 @@ impl eframe::App for App {
                 }
                 if ui.add_enabled(loaded, egui::Button::new(i18n::t("playback.stop_button"))).clicked() {
                     self.player.stop();
-                    self.playback_highlight = None;
-                    if self.reading.is_none() {
+                        if self.reading.is_none() {
                         self.highlight = None;
                     }
                 }
@@ -810,8 +926,7 @@ impl eframe::App for App {
             });
             ui.separator();
             let tfont = transcript_font(self.font_size);
-            // 整份逐字稿組成單一文字區，才能跨行選取與右鍵複製
-            let transcript_text = self.transcript_text();
+            let (transcript_text, committed_len) = self.display_transcript();
             let mut scroll_to_bottom = false;
             if self.scroll_bottom && !transcript_text.is_empty() {
                 scroll_to_bottom = true;
@@ -819,25 +934,15 @@ impl eframe::App for App {
             }
             let mut edit_text = transcript_text.clone();
             let mut speak_request: Option<String> = None;
+            let mut speak_from: Option<usize> = None;
             let mut seek_to: Option<f32> = None;
-            // 每個段落對應的字元範圍與起始時間（點擊逐字稿跳轉播放位置用）
-            let caption_ranges: Vec<(usize, usize, f32)> = {
-                let mut ranges = Vec::new();
-                let mut off = 0usize;
-                for c in &self.captions {
-                    let len = c.text.chars().count();
-                    ranges.push((off, off + len, c.start));
-                    off += len + 1;
-                }
-                ranges
-            };
+            let word_spans = word_char_spans(&self.captions, &self.words);
             let has_recording = self.player.is_loaded();
             let highlight = self.highlight;
-            // 逐字稿行距與字距：依字級等比放大，提升長篇閱讀舒適度
             let line_height = (self.font_size * 1.6).round();
             let letter_spacing = (self.font_size * 0.08).round();
             let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                let mut fmt = egui::TextFormat {
+                let fmt = egui::TextFormat {
                     font_id: tfont.clone(),
                     color: ui.visuals().text_color(),
                     extra_letter_spacing: letter_spacing,
@@ -846,26 +951,30 @@ impl eframe::App for App {
                 };
                 let mut job = egui::text::LayoutJob::default();
                 job.wrap.max_width = wrap_width;
-                match highlight {
-                    Some((a, b)) if a < b => {
-                        let start = char_to_byte(text, a);
-                        let end = char_to_byte(text, b).min(text.len());
-                        if start > 0 {
-                            job.append(&text[..start], 0.0, fmt.clone());
-                        }
-                        if end > start {
-                            let mut hfmt = fmt.clone();
-                            hfmt.background = ui.visuals().selection.bg_fill;
-                            job.append(&text[start..end], 0.0, hfmt);
-                        }
-                        if end < text.len() {
-                            job.append(&text[end..], 0.0, fmt.clone());
-                        }
+                let committed_bytes = char_to_byte(text, committed_len);
+                let hl = highlight.filter(|(a, _)| *a < committed_len);
+                if let Some((a, b)) = hl {
+                    let start = char_to_byte(text, a);
+                    let end = char_to_byte(text, b).min(committed_bytes);
+                    if start > 0 {
+                        job.append(&text[..start], 0.0, fmt.clone());
                     }
-                    _ => {
-                        fmt.color = ui.visuals().text_color();
-                        job.append(text, 0.0, fmt);
+                    if end > start {
+                        let mut hfmt = fmt.clone();
+                        hfmt.background = egui::Color32::from_rgb(255, 210, 90);
+                        hfmt.color = egui::Color32::from_rgb(30, 25, 10);
+                        job.append(&text[start..end], 0.0, hfmt);
                     }
+                    if committed_bytes > end {
+                        job.append(&text[end..committed_bytes], 0.0, fmt.clone());
+                    }
+                } else if committed_bytes > 0 {
+                    job.append(&text[..committed_bytes], 0.0, fmt.clone());
+                }
+                if committed_bytes < text.len() {
+                    let mut pfmt = fmt;
+                    pfmt.color = ui.visuals().weak_text_color();
+                    job.append(&text[committed_bytes..], 0.0, pfmt);
                 }
                 ui.fonts(|f| f.layout_job(job))
             };
@@ -884,15 +993,30 @@ impl eframe::App for App {
                         .desired_width(f32::INFINITY)
                         .desired_rows(1)
                         .show(ui);
-                    if has_recording && out.response.clicked() {
-                        // 點擊逐字稿段落：把播放位置移到該段開頭（播放中則直接跳播）
-                        if let Some(r) = out.state.cursor.char_range() {
-                            let idx = r.primary.index.min(r.secondary.index);
-                            if let Some(&(_, _, start)) = caption_ranges
-                                .iter()
-                                .find(|(a, b, _)| idx >= *a && idx <= *b)
-                            {
+                    let clicked_char = out
+                        .state
+                        .cursor
+                        .char_range()
+                        .map(|r| r.primary.index.min(r.secondary.index));
+                    let clicked_time = clicked_char.and_then(|idx| {
+                        word_spans
+                            .iter()
+                            .find(|(a, b, _, _)| idx >= *a && idx < *b)
+                            .or_else(|| word_spans.iter().find(|(a, _, _, _)| *a > idx))
+                            .or_else(|| word_spans.last())
+                            .map(|(_, _, s, _)| *s)
+                    });
+                    if out.response.clicked() {
+                        if let (Some(idx), Some(start)) = (clicked_char, clicked_time) {
+                            if self.player.is_playing() {
                                 seek_to = Some(start);
+                            } else {
+                                if has_recording {
+                                    self.player.seek(start);
+                                }
+                                if idx < committed_len {
+                                    speak_from = Some(idx);
+                                }
                             }
                         }
                     }
@@ -958,6 +1082,26 @@ impl eframe::App for App {
                             }
                             ui.close_menu();
                         }
+                        if let Some(idx) = clicked_char.filter(|i| *i < committed_len) {
+                            if ui.button(i18n::t("transcript.speak_from_here")).clicked() {
+                                speak_from = Some(idx);
+                                ui.close_menu();
+                            }
+                        }
+                        if has_recording {
+                            if let Some(start) = clicked_time {
+                                if ui.button(i18n::t("playback.play_from_here")).clicked() {
+                                    if self.reading.take().is_some() {
+                                        self.tts.stop();
+                                    }
+                                    self.playback_word = None;
+                                    if let Err(e) = self.player.play_from(start) {
+                                        self.status = format!("{} {}", i18n::t("playback.play_failed"), e);
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                        }
                     });
                     out.response
                 });
@@ -965,13 +1109,18 @@ impl eframe::App for App {
             if let Some(text) = speak_request {
                 self.reading = None;
                 self.highlight = None;
+                self.playback_word = None;
                 self.tts.speak(&text, self.voice_choice.as_deref());
+            }
+            if let Some(idx) = speak_from {
+                self.player.pause();
+                self.start_reading_from(idx);
             }
             if let Some(t) = seek_to {
                 if self.reading.take().is_some() {
                     self.tts.stop();
                 }
-                self.playback_highlight = None;
+                self.playback_word = None;
                 if self.player.is_playing() {
                     if let Err(e) = self.player.play_from(t) {
                         self.status = format!("{} {}", i18n::t("playback.play_failed"), e);
@@ -1036,13 +1185,13 @@ impl eframe::App for App {
                 }
             }
 
-            ui.separator();
-            ui.heading(i18n::t("transcript.live_label"));
-            ui.label(egui::RichText::new(&self.partial).font(tfont.clone()));
         });
 
-        // 持續重繪以顯示即時 partial
-        ctx.request_repaint_after(Duration::from_millis(150));
+        let active = self.is_recording
+            || self.player.is_playing()
+            || self.reading.is_some()
+            || self.tts.is_speaking();
+        ctx.request_repaint_after(Duration::from_millis(if active { 40 } else { 200 }));
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -1066,6 +1215,51 @@ impl App {
             text.push_str(&c.text);
         }
         text
+    }
+
+    /// 顯示用文字：已定案內容加上即時 partial，回傳 (全文, 已定案字元數)
+    fn display_transcript(&self) -> (String, usize) {
+        let committed = self.transcript_text();
+        let committed_len = committed.chars().count();
+        if self.partial.is_empty() {
+            return (committed, committed_len);
+        }
+        let mut text = committed;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&self.partial);
+        (text, committed_len)
+    }
+
+    fn start_reading_from(&mut self, start_char: usize) {
+        let text = self.transcript_text();
+        if text.is_empty() {
+            return;
+        }
+        let start_char = start_char.min(text.chars().count().saturating_sub(1));
+        let mut sentences = split_sentences(&text)
+            .into_iter()
+            .filter(|(_, b)| *b > start_char)
+            .collect::<Vec<_>>();
+        if let Some((a, _)) = sentences.first_mut() {
+            *a = (*a).max(start_char);
+        }
+        if sentences.is_empty() {
+            return;
+        }
+        let (a, b) = sentences[0];
+        if let Some(s) = slice_chars(&text, a, b) {
+            self.reading = Some(ReadingState {
+                sentences,
+                current: 0,
+                last_completed: self.tts.completed_count(),
+            });
+            self.highlight = Some((a, b));
+            self.scroll_to_char = Some(a);
+            self.playback_word = None;
+            self.tts.speak(&s, self.voice_choice.as_deref());
+        }
     }
 
     fn export_voiceover(&mut self) {
@@ -1421,17 +1615,7 @@ fn parse_srt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
                 let text = lines[2..].join("\n");
                 if !text.trim().is_empty() {
                     captions.push(Caption { start, end, text: text.clone() });
-                    // 簡單的單字分割
-                    for (i, word_text) in text.split_whitespace().enumerate() {
-                        let w_start = start + (end - start) * i as f32 / text.split_whitespace().count().max(1) as f32;
-                        let w_end = start + (end - start) * (i + 1) as f32 / text.split_whitespace().count().max(1) as f32;
-                        words.push(tinyasr::Word {
-                            text: word_text.to_string(),
-                            start: w_start,
-                            end: w_end,
-                            join: false,
-                        });
-                    }
+                    words.extend(timed_char_words(&text, start, end));
                 }
             }
         }
@@ -1465,16 +1649,7 @@ fn parse_vtt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
                 let text = lines[1..].join("\n");
                 if !text.trim().is_empty() {
                     captions.push(Caption { start, end, text: text.clone() });
-                    for (i, word_text) in text.split_whitespace().enumerate() {
-                        let w_start = start + (end - start) * i as f32 / text.split_whitespace().count().max(1) as f32;
-                        let w_end = start + (end - start) * (i + 1) as f32 / text.split_whitespace().count().max(1) as f32;
-                        words.push(tinyasr::Word {
-                            text: word_text.to_string(),
-                            start: w_start,
-                            end: w_end,
-                            join: false,
-                        });
-                    }
+                    words.extend(timed_char_words(&text, start, end));
                 }
             }
         }
@@ -1505,16 +1680,7 @@ fn parse_txt(content: &str) -> (Vec<Caption>, Vec<tinyasr::Word>, Option<String>
             let start = current_time;
             let end = current_time + 5.0; // 預估每行 5 秒
             captions.push(Caption { start, end, text: line.to_string() });
-            for (i, word_text) in line.split_whitespace().enumerate() {
-                let w_start = start + (end - start) * i as f32 / line.split_whitespace().count().max(1) as f32;
-                let w_end = start + (end - start) * (i + 1) as f32 / line.split_whitespace().count().max(1) as f32;
-                words.push(tinyasr::Word {
-                    text: word_text.to_string(),
-                    start: w_start,
-                    end: w_end,
-                    join: false,
-                });
-            }
+            words.extend(timed_char_words(line, start, end));
             current_time = end;
         }
     }
@@ -1570,6 +1736,7 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::join_words;
 
     fn collect_text(shapes: &[egui::epaint::ClippedShape]) -> String {
         let mut s = String::new();
@@ -1660,6 +1827,7 @@ mod tests {
             26.0,
             Some("voice-abc".to_string()),
             true,
+            None,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -1731,5 +1899,46 @@ mod tests {
         }
         let joined: String = cues.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(joined.chars().count(), 30);
+    }
+
+    #[test]
+    fn word_char_spans_align_with_transcript() {
+        let words = vec![
+            w("Hello", 0.1, 0.4, false),
+            w("world", 0.5, 0.9, false),
+            w("你好", 1.0, 1.4, true),
+            w("。", 1.4, 1.6, true),
+        ];
+        let text = join_words(&words);
+        let captions = vec![Caption { start: 0.1, end: 1.6, text: text.clone() }];
+        let spans = word_char_spans(&captions, &words);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(&text[char_to_byte(&text, spans[0].0)..char_to_byte(&text, spans[0].1)], "Hello");
+        assert_eq!(&text[char_to_byte(&text, spans[1].0)..char_to_byte(&text, spans[1].1)], "world");
+        assert_eq!(&text[char_to_byte(&text, spans[2].0)..char_to_byte(&text, spans[2].1)], "你好");
+        assert_eq!(&text[char_to_byte(&text, spans[3].0)..char_to_byte(&text, spans[3].1)], "。");
+    }
+
+    #[test]
+    fn word_char_spans_across_captions_and_imports() {
+        let c1 = "你好，世界。";
+        let c2 = "這是測試";
+        let w1 = timed_char_words(c1, 0.0, 3.0);
+        let w2 = timed_char_words(c2, 3.0, 5.0);
+        let mut words = w1;
+        words.extend(w2);
+        let captions = vec![
+            Caption { start: 0.0, end: 3.0, text: c1.to_string() },
+            Caption { start: 3.0, end: 5.0, text: c2.to_string() },
+        ];
+        let text = format!("{c1}\n{c2}");
+        let spans = word_char_spans(&captions, &words);
+        assert_eq!(spans.len(), c1.chars().count() + c2.chars().count());
+        for (a, b, _, _) in &spans {
+            assert_eq!(b - a, 1);
+            assert!(*a < text.chars().count());
+        }
+        assert_eq!(&text[char_to_byte(&text, spans[0].0)..char_to_byte(&text, spans[0].1)], "你");
+        assert_eq!(&text[char_to_byte(&text, spans[c1.chars().count()].0)..char_to_byte(&text, spans[c1.chars().count()].1)], "這");
     }
 }

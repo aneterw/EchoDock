@@ -26,6 +26,7 @@
     "font_size_increase": "A+",
     "simplified_to_traditional": "Simp→Trad",
     "traditional_to_simplified": "Trad→Simp",
+    "speak_from_here": "Read from here",
     "live_label": "Live (unfinalized)",
     "export_txt": "Transcript Text (*.txt)",
     "export_srt": "Subtitle SRT (*.srt)",
@@ -52,6 +53,7 @@
   },
   "playback": {
     "heading": "Playback:",
+    "play_from_here": "Play from here",
     "play_button": "▶ Play",
     "pause_button": "⏸ Pause",
     "stop_button": "⏹ Stop",
