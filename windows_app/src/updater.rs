@@ -174,11 +174,13 @@ pub fn launch_silent_installer(
     if let Some(parent) = script.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // 使用 start /B 在同一控制台背景執行，不建立新視窗
+    // ping 替代 timeout 以避免互動式需求
     let content = format!(
         "@echo off\r\n\
          ping -n 3 127.0.0.1 >nul\r\n\
          \"{}\" /S /D=\"{}\"\r\n\
-         start \"\" \"{}\"\r\n",
+         start /B \"\" \"{}\"\r\n",
         setup_path.display(),
         install_dir.display(),
         exe_path.display()
