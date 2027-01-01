@@ -4,6 +4,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Registry::HKEY;
+use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS};
+use windows::core::PCWSTR;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_API: &str = "https://api.github.com/repos/aneterw/EchoDock/releases/latest";
@@ -168,19 +172,58 @@ pub fn download_and_launch(info: &UpdateInfo) -> Result<(), String> {
 pub fn launch_silent_installer(
     setup_path: &Path,
     install_dir: &Path,
-    exe_path: &Path,
+    current_exe: &Path,
 ) -> Result<(), String> {
-    // 直接啟動 NSIS 安裝程式（靜默安裝），不經過 cmd.exe，避免終端視窗閃爍
-    // 安裝程式會處理舊版檔案鎖定問題，不需要事先 taskkill（避免殺掉自己）
-    let mut cmd = Command::new(setup_path);
-    cmd.arg("/S")
-        .arg(format!("/D={}", install_dir.display()))
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn().map_err(|e| e.to_string())?;
-
-    // 安裝程式已在背景啟動，當前進程可安全退出
+    // 使用 ShellExecuteEx 與 runas verb 觸發 UAC 提權，避免 "需要提升權限" 錯誤
+    let setup_path_str = setup_path.to_string_lossy();
+    let params = format!("/S /D={}", install_dir.display());
+    
+    let setup_wide: Vec<u16> = setup_path_str.encode_utf16().chain(Some(0)).collect();
+    let params_wide: Vec<u16> = params.encode_utf16().chain(Some(0)).collect();
+    let runas_wide: Vec<u16> = "runas\0".encode_utf16().collect();
+    
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND(0),
+        lpVerb: PCWSTR(runas_wide.as_ptr()),
+        lpFile: PCWSTR(setup_wide.as_ptr()),
+        lpParameters: PCWSTR(params_wide.as_ptr()),
+        lpDirectory: PCWSTR::null(),
+        nShow: 1, // SW_SHOWNORMAL
+        hInstApp: windows::Win32::Foundation::HINSTANCE(0),
+        lpIDList: std::ptr::null_mut(),
+        lpClass: PCWSTR::null(),
+        hkeyClass: HKEY::default(),
+        dwHotKey: 0,
+        Anonymous: unsafe { std::mem::zeroed() },
+        hProcess: windows::Win32::Foundation::HANDLE::default(),
+    };
+    
+    unsafe {
+        ShellExecuteExW(&mut sei).map_err(|e| format!("啟動安裝程式失敗（需要管理員權限）：{}", e))?;
+    }
+    
+    // 等待安裝程式完成
+    if !sei.hProcess.is_invalid() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        
+        unsafe {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(sei.hProcess);
+        }
+    }
+    
+    // 安裝完成後，重新啟動應用程式
+    let new_exe = install_dir.join("EchoDock.exe");
+    if new_exe.exists() {
+        std::process::Command::new(&new_exe)
+            .spawn()
+            .map_err(|e| format!("重新啟動應用程式失敗：{}", e))?;
+    }
+    
+    // 當前進程退出
     std::process::exit(0);
 }
 
