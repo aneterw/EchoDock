@@ -78,6 +78,8 @@
     "play_failed": "播放失敗：",
     "not_loaded": "尚未載入錄音",
     "import_audio": "匯入錄音音頻",
+    "clear_imported": "清除匯入錄音",
+    "cleared_imported": "已清除匯入錄音",
     "loaded": "已載入：",
     "load_failed": "載入失敗："
   },

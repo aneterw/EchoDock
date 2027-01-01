@@ -116,6 +116,8 @@ pub struct PlaybackTranslations {
     pub import_audio: String,
     pub loaded: String,
     pub load_failed: String,
+    pub clear_imported: String,
+    pub cleared_imported: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -352,6 +354,8 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "import_audio" => Some(trans.playback.import_audio.clone()),
             "loaded" => Some(trans.playback.loaded.clone()),
             "load_failed" => Some(trans.playback.load_failed.clone()),
+            "clear_imported" => Some(trans.playback.clear_imported.clone()),
+            "cleared_imported" => Some(trans.playback.cleared_imported.clone()),
             _ => None,
         },
         "eula" => match field {

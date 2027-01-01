@@ -181,6 +181,16 @@ impl Player {
         !self.shared.lock().unwrap().samples.is_empty()
     }
 
+    /// 卸載已匯入的錄音音訊（僅清除記憶體，不刪除檔案）
+    pub fn unload(&mut self) {
+        self.stop();
+        let mut st = self.shared.lock().unwrap();
+        st.samples.clear();
+        st.pos = 0.0;
+        st.playing = false;
+        self.stream = None;
+    }
+
     pub fn is_playing(&self) -> bool {
         self.shared.lock().unwrap().playing
     }

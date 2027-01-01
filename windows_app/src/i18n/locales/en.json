@@ -78,6 +78,8 @@
     "play_failed": "Playback failed: ",
     "not_loaded": "No recording loaded",
     "import_audio": "Import Recording Audio",
+    "clear_imported": "Clear Imported Recording",
+    "cleared_imported": "Imported recording cleared",
     "loaded": "Loaded: ",
     "load_failed": "Load failed: "
   },

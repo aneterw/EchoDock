@@ -1163,6 +1163,11 @@ impl eframe::App for App {
                         }
                     }
                 }
+                if ui.add_enabled(loaded, egui::Button::new(i18n::t("playback.clear_imported"))).clicked() {
+                    self.player.unload();
+                    self.rec_path = None;
+                    self.status = i18n::t("playback.cleared_imported");
+                }
                 ui.label(format!(
                     "{} / {}",
                     format_time(self.player.position_secs()),
