@@ -170,28 +170,23 @@ pub fn launch_silent_installer(
     install_dir: &Path,
     exe_path: &Path,
 ) -> Result<(), String> {
-    let script = update_script_path();
-    if let Some(parent) = script.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    // 使用 start /B 在同一控制台背景執行，不建立新視窗
-    // ping 替代 timeout 以避免互動式需求
-    let content = format!(
-        "@echo off\r\n\
-         ping -n 3 127.0.0.1 >nul\r\n\
-         \"{}\" /S /D=\"{}\"\r\n\
-         start /B \"\" \"{}\"\r\n",
-        setup_path.display(),
-        install_dir.display(),
-        exe_path.display()
-    );
-    std::fs::write(&script, content).map_err(|e| e.to_string())?;
-    Command::new("cmd.exe")
-        .arg("/C")
-        .arg(&script)
+    // 先結束舊版 EchoDock，避免安裝程式鎖定執行檔
+    let _ = Command::new("taskkill")
+        .args(["/IM", "EchoDock.exe", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    // 直接啟動 NSIS 安裝程式（靜默安裝），不經過 cmd.exe，避免終端視窗閃爍
+    let mut cmd = Command::new(setup_path);
+    cmd.arg("/S")
+        .arg(format!("/D={}", install_dir.display()))
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map_err(|e| e.to_string())?;
+
     Ok(())
 }
 

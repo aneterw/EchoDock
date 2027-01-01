@@ -61,10 +61,10 @@
     "edge_tts_available": "Edge TTS Available",
     "edge_tts_unavailable": "Edge TTS unavailable, using SAPI",
     "edge_tts_generating": "Generating voiceover (Edge TTS)...",
-    "tts_rate_title": "Speech rate:",
-    "tts_rate_percent": "Speech rate percent",
-    "tts_rate_decrease": "Decrease speech rate",
-    "tts_rate_increase": "Increase speech rate"
+    "rate_title": "Speech rate:",
+    "rate_percent": "Speech rate percent",
+    "rate_decrease": "Decrease speech rate",
+    "rate_increase": "Increase speech rate"
   },
   "playback": {
     "heading": "Playback:",

@@ -95,10 +95,10 @@ pub struct TtsTranslations {
     pub edge_tts_available: String,
     pub edge_tts_unavailable: String,
     pub edge_tts_generating: String,
-    pub tts_rate_title: String,
-    pub tts_rate_percent: String,
-    pub tts_rate_decrease: String,
-    pub tts_rate_increase: String,
+    pub rate_title: String,
+    pub rate_percent: String,
+    pub rate_decrease: String,
+    pub rate_increase: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -332,10 +332,10 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "edge_tts_available" => Some(trans.tts.edge_tts_available.clone()),
             "edge_tts_unavailable" => Some(trans.tts.edge_tts_unavailable.clone()),
             "edge_tts_generating" => Some(trans.tts.edge_tts_generating.clone()),
-            "tts_rate_title" => Some(trans.tts.tts_rate_title.clone()),
-            "tts_rate_percent" => Some(trans.tts.tts_rate_percent.clone()),
-            "tts_rate_decrease" => Some(trans.tts.tts_rate_decrease.clone()),
-            "tts_rate_increase" => Some(trans.tts.tts_rate_increase.clone()),
+            "rate_title" => Some(trans.tts.rate_title.clone()),
+            "rate_percent" => Some(trans.tts.rate_percent.clone()),
+            "rate_decrease" => Some(trans.tts.rate_decrease.clone()),
+            "rate_increase" => Some(trans.tts.rate_increase.clone()),
             _ => None,
         },
         "playback" => match field {

@@ -61,10 +61,10 @@
     "edge_tts_available": "Edge TTS 可用",
     "edge_tts_unavailable": "Edge TTS 不可用，使用 SAPI",
     "edge_tts_generating": "正在生成配音 (Edge TTS)...",
-    "tts_rate_title": "语速：",
-    "tts_rate_percent": "语速百分比",
-    "tts_rate_decrease": "语速减少",
-    "tts_rate_increase": "语速增加"
+    "rate_title": "语速：",
+    "rate_percent": "语速百分比",
+    "rate_decrease": "语速减少",
+    "rate_increase": "语速增加"
   },
   "playback": {
     "heading": "回放：",
