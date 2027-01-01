@@ -352,7 +352,7 @@ fn append_silence_to_wav(path: &Path, target_duration_secs: f32) -> Result<(), S
 }
 
 enum TtsCmd {
-    Speak { text: String, voice_id: Option<String> },
+    Speak { text: String, voice_id: Option<String>, rate_percent: i32 },
     Stop,
     Quit,
 }
@@ -391,7 +391,12 @@ impl Tts {
         self.completed.load(Ordering::Relaxed)
     }
 
-    pub fn speak(&self, text: &str, voice_id: Option<&str>) {
+    pub fn speak(
+        &self,
+        text: &str,
+        voice_id: Option<&str>,
+        rate_percent: i32,
+    ) {
         if text.trim().is_empty() {
             return;
         }
@@ -399,6 +404,7 @@ impl Tts {
         let _ = self.tx.send(TtsCmd::Speak {
             text: text.to_string(),
             voice_id: voice_id.map(str::to_string),
+            rate_percent: rate_percent.clamp(-20, 20),
         });
     }
 
@@ -476,12 +482,21 @@ fn worker(
             TtsCmd::Stop => {
                 // 閒置時收到停止：沒有可停止的朗讀
             }
-            TtsCmd::Speak { text, voice_id } => {
+            TtsCmd::Speak {
+                text,
+                voice_id,
+                rate_percent,
+            } => {
                 if let Some(id) = voice_id.as_deref() {
                     if let Err(e) = set_voice(&voice, id) {
                         record_error(&error, format!("i18n:tts_engine.set_voice_failed {e}"));
                         continue;
                     }
+                }
+                // SAPI 速率範圍 -10~10，每級約 10%；將 -20~+20% 對映為 ±2 級
+                let rate_level = (rate_percent as f32 / 10.0).round().clamp(-10.0, 10.0) as i32;
+                unsafe {
+                    voice.SetRate(rate_level).ok();
                 }
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;

@@ -41,6 +41,7 @@ struct Settings {
     font_family: Option<String>,
     font_size: Option<f32>,
     voice_id: Option<String>,
+    tts_rate_percent: Option<i32>,
     eula_accepted: bool,
     language: Option<String>,
     github_token: Option<String>,
@@ -74,6 +75,10 @@ fn load_settings_from(path: &std::path::Path) -> Settings {
             .get("voice_id")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+        tts_rate_percent: v
+            .get("tts_rate_percent")
+            .and_then(|x| x.as_i64())
+            .map(|x| x as i32),
         eula_accepted: v.get("eula_accepted").and_then(|x| x.as_bool()).unwrap_or(false),
         language: v
             .get("language")
@@ -88,6 +93,7 @@ fn write_settings(
     font_family: Option<String>,
     font_size: f32,
     voice_id: Option<String>,
+    tts_rate_percent: Option<i32>,
     eula_accepted: bool,
     language: Option<String>,
 ) -> std::io::Result<()> {
@@ -103,6 +109,7 @@ fn write_settings(
         "font_family": font_family,
         "font_size": font_size,
         "voice_id": voice_id,
+        "tts_rate_percent": tts_rate_percent,
         "eula_accepted": eula_accepted,
         "language": language,
         "github_token": existing_token,
@@ -293,6 +300,8 @@ struct App {
     voiceover_rx: Option<mpsc::Receiver<VoiceoverEvt>>,
     /// 目前逐字稿是否來自匯入的字幕/文字檔（true 時匯出配音直接保留原始每條 cue 的時間軸）
     has_imported_cues: bool,
+    /// 朗讀語速調整（-20~+20%）
+    tts_rate_percent: Option<i32>,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -663,6 +672,7 @@ impl App {
             font_size,
             voices,
             voice_choice,
+            tts_rate_percent: settings.tts_rate_percent,
             tts: tts::Tts::spawn(),
             reading: None,
             highlight: None,
@@ -830,7 +840,7 @@ impl eframe::App for App {
                 if state.current < state.sentences.len() {
                     let (a, b) = state.sentences[state.current];
                     if let Some(s) = slice_chars(&full_text, a, b) {
-                        self.tts.speak(&s, self.voice_choice.as_deref());
+                        self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
                         self.highlight = Some((a, b));
                         self.scroll_to_char = Some(a);
                     }
@@ -1045,7 +1055,7 @@ impl eframe::App for App {
                         if let Some(s) = sel_now {
                             self.reading = None;
                             self.highlight = None;
-                            self.tts.speak(&s, self.voice_choice.as_deref());
+                            self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
                         }
                     }
                     if ui
@@ -1064,7 +1074,7 @@ impl eframe::App for App {
                                 });
                                 self.highlight = Some((a, b));
                                 self.scroll_to_char = Some(a);
-                                self.tts.speak(&s, self.voice_choice.as_deref());
+                                self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
                             }
                         }
                     }
@@ -1088,6 +1098,25 @@ impl eframe::App for App {
                     });
                 if voice_choice != self.voice_choice {
                     self.voice_choice = voice_choice;
+                    self.save_settings();
+                }
+                ui.separator();
+                ui.label(i18n::t("tts.rate_title"));
+                if ui
+                    .button(i18n::t("tts.rate_decrease"))
+                    .on_hover_text(i18n::t("tts.rate_percent"))
+                    .clicked()
+                {
+                    self.tts_rate_percent = Some((self.tts_rate_percent.unwrap_or(0) - 5).clamp(-20, 20));
+                    self.save_settings();
+                }
+                ui.label(format!("{}%", self.tts_rate_percent.unwrap_or(0)));
+                if ui
+                    .button(i18n::t("tts.rate_increase"))
+                    .on_hover_text(i18n::t("tts.rate_percent"))
+                    .clicked()
+                {
+                    self.tts_rate_percent = Some((self.tts_rate_percent.unwrap_or(0) + 5).clamp(-20, 20));
                     self.save_settings();
                 }
                 ui.separator();
@@ -1336,7 +1365,7 @@ impl eframe::App for App {
                 self.reading = None;
                 self.highlight = None;
                 self.playback_word = None;
-                self.tts.speak(&text, self.voice_choice.as_deref());
+                self.tts.speak(&text, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
             }
             if let Some(idx) = speak_from {
                 self.player.pause();
@@ -1562,7 +1591,7 @@ impl App {
             self.highlight = Some((a, b));
             self.scroll_to_char = Some(a);
             self.playback_word = None;
-            self.tts.speak(&s, self.voice_choice.as_deref());
+            self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
         }
     }
 
@@ -1723,6 +1752,7 @@ impl App {
             font_family,
             self.font_size,
             self.voice_choice.clone(),
+            self.tts_rate_percent,
             self.eula_accepted,
             Some(self.lang.clone()),
         ) {
