@@ -275,6 +275,12 @@ struct App {
     update_status: Option<String>,
     /// 語音配音匯出完成提示
     voiceover_export_done: Option<String>,
+    /// 語音配音匯出對話框顯示的路徑
+    voiceover_export_path: Option<String>,
+    /// 語音配音匯出對話框是否開啟
+    voiceover_export_dialog_open: bool,
+    /// 語音配音對話框是否應關閉（由按鈕點擊設定）
+    voiceover_export_should_close: bool,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -587,6 +593,9 @@ impl App {
             update_dismissed: false,
             update_status: None,
             voiceover_export_done: None,
+            voiceover_export_path: None,
+            voiceover_export_dialog_open: false,
+            voiceover_export_should_close: false,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
@@ -1312,26 +1321,37 @@ impl eframe::App for App {
 
         // 語音配音匯出完成提示
         if let Some(path) = self.voiceover_export_done.take() {
-            let mut open = true;
-            egui::Window::new(i18n::t("tts.voiceover_exported"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(i18n::t("tts.voiceover_exported_msg"));
-                    ui.add_space(8.0);
-                    ui.label(path);
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(i18n::t("common.ok")).clicked() {
-                                // 窗口會自動關閉，因為 open 會在下一幀被設為 false
-                            }
+            self.voiceover_export_path = Some(path);
+            self.voiceover_export_dialog_open = true;
+        }
+        if let Some(path) = &self.voiceover_export_path {
+            if self.voiceover_export_dialog_open {
+                egui::Window::new(i18n::t("tts.voiceover_exported"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .min_width(400.0)
+                    .open(&mut self.voiceover_export_dialog_open)
+                    .show(ctx, |ui| {
+                        ui.label(i18n::t("tts.voiceover_exported_msg"));
+                        ui.add_space(8.0);
+                        ui.label(path);
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(i18n::t("common.ok")).clicked() {
+                                    self.voiceover_export_should_close = true;
+                                }
+                            });
                         });
                     });
-                });
-            // 手動關閉窗口（egui 會在下一幀檢查 open）
+                if self.voiceover_export_should_close {
+                    self.voiceover_export_dialog_open = false;
+                    self.voiceover_export_should_close = false;
+                }
+            }
+        } else {
+            self.voiceover_export_dialog_open = false;
         }
 
         let active = self.is_recording
