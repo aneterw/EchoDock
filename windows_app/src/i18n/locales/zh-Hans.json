@@ -197,6 +197,8 @@
     "temperature_label": "温度：",
     "max_tokens_label": "最大 Token：",
     "summarize_button": "生成摘要",
+    "summarize_zh": "生成中文摘要",
+    "summarize_en": "生成英文摘要",
     "summarizing": "正在生成摘要…",
     "summarize_done": "摘要生成完成",
     "summarize_failed": "摘要生成失败：",
@@ -208,6 +210,8 @@
     "summary_font_label": "字体：",
     "summary_font_size_label": "字级：",
     "summary_export_dialog_title": "导出摘要",
-    "summary_export_filter": "Markdown 文件 (*.md)"
+    "summary_export_filter": "Markdown 文件 (*.md)",
+    "convert_to_traditional": "简→繁",
+    "convert_to_simplified": "繁→简"
   }
 }

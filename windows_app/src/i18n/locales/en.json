@@ -197,6 +197,8 @@
     "temperature_label": "Temperature:",
     "max_tokens_label": "Max Tokens:",
     "summarize_button": "Generate Summary",
+    "summarize_zh": "Generate Chinese Summary",
+    "summarize_en": "Generate English Summary",
     "summarizing": "Generating summary...",
     "summarize_done": "Summary generated",
     "summarize_failed": "Summary generation failed:",
@@ -208,6 +210,8 @@
     "summary_font_label": "Font:",
     "summary_font_size_label": "Size:",
     "summary_export_dialog_title": "Export Summary",
-    "summary_export_filter": "Markdown File (*.md)"
+    "summary_export_filter": "Markdown File (*.md)",
+    "convert_to_traditional": "Simplified → Traditional",
+    "convert_to_simplified": "Traditional → Simplified"
   }
 }

@@ -203,27 +203,10 @@ pub fn launch_silent_installer(
     unsafe {
         ShellExecuteExW(&mut sei).map_err(|e| format!("啟動安裝程式失敗（需要管理員權限）：{}", e))?;
     }
-    
-    // 等待安裝程式完成
-    if !sei.hProcess.is_invalid() {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
-        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-        
-        unsafe {
-            WaitForSingleObject(sei.hProcess, INFINITE);
-            let _ = windows::Win32::Foundation::CloseHandle(sei.hProcess);
-        }
-    }
-    
-    // 安裝完成後，重新啟動應用程式
-    let new_exe = install_dir.join("EchoDock.exe");
-    if new_exe.exists() {
-        std::process::Command::new(&new_exe)
-            .spawn()
-            .map_err(|e| format!("重新啟動應用程式失敗：{}", e))?;
-    }
-    
-    // 當前進程退出
+
+    // 不等待安裝程式完成：NSIS 安裝程式的 .onInit 會執行 taskkill 杀死
+    // 當前運行的 EchoDock.exe，若這裡等待會導致當前進程被杀死後
+    // 後續重新啟動代碼不執行。直接退出，讓安裝程式以獨立進程完成安裝。
     std::process::exit(0);
 }
 

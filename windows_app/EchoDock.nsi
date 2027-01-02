@@ -90,6 +90,9 @@ Section "$(SEC_MAIN)"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "Publisher" "${APP_PUB}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString" "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation" "$INSTDIR"
+
+  # 安裝完成後自動啟動 EchoDock（升級時舊程式已被 taskkill 杀死，此處安全啟動新版本）
+  Exec '"$INSTDIR\EchoDock.exe"'
 SectionEnd
 
 Section "$(SEC_DESKTOP)"

@@ -92,6 +92,8 @@ pub struct SummarySettings {
     pub user_prompt_template: String,
     pub timeout_secs: u64,
     pub max_retries: u32,
+    /// 摘要語言："zh" 中文 / "en" 英文
+    pub language: String,
 }
 
 impl Default for SummarySettings {
@@ -107,11 +109,12 @@ impl Default for SummarySettings {
             user_prompt_template: DEFAULT_USER_PROMPT_TEMPLATE.to_string(),
             timeout_secs: 120,
             max_retries: 2,
+            language: "zh".to_string(),
         }
     }
 }
 
-const DEFAULT_SYSTEM_PROMPT: &str = r#"你是專業的會議記錄摘要助手。請根據提供的逐字稿內容，生成結構化、易讀的會議摘要。
+pub const DEFAULT_SYSTEM_PROMPT: &str = r#"你是專業的會議記錄摘要助手。請根據提供的逐字稿內容，生成結構化、易讀的會議摘要。
 
 輸出格式要求：
 1. 使用繁體中文
@@ -125,7 +128,30 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是專業的會議記錄摘要助手�
 4. 保持客觀、精簡，避免冗長敘述
 5. 重要資訊（數字、日期、人名、專有名詞）務必準確"#;
 
-const DEFAULT_USER_PROMPT_TEMPLATE: &str = r#"請總結以下會議逐字稿：
+pub const DEFAULT_USER_PROMPT_TEMPLATE: &str = r#"請總結以下會議逐字稿：
+
+---
+{transcript}
+---
+"#;
+
+/// 英文預設系統提示詞
+pub const DEFAULT_SYSTEM_PROMPT_EN: &str = r#"You are a professional meeting summary assistant. Please generate a structured and readable meeting summary based on the provided transcript content.
+
+Output format requirements:
+1. Use English
+2. Use Markdown format
+3. Include the following sections (depending on content):
+   - **Meeting Overview**: meeting topic, time, participants, meeting type
+   - **Key Decisions**: important decisions made during the meeting
+   - **Action Items**: specific tasks, assignees, deadlines
+   - **Key Discussions**: main discussion topics and viewpoints summary
+   - **Follow-ups**: items that need follow-up
+4. Keep objective and concise, avoid verbose descriptions
+5. Important information (numbers, dates, names, proper nouns) must be accurate"#;
+
+/// 英文預設使用者提示詞模板
+pub const DEFAULT_USER_PROMPT_TEMPLATE_EN: &str = r#"Please summarize the following meeting transcript:
 
 ---
 {transcript}

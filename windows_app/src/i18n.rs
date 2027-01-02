@@ -242,6 +242,8 @@ pub struct SummaryTranslations {
     pub temperature_label: String,
     pub max_tokens_label: String,
     pub summarize_button: String,
+    pub summarize_zh: String,
+    pub summarize_en: String,
     pub summarizing: String,
     pub summarize_done: String,
     pub summarize_failed: String,
@@ -254,6 +256,8 @@ pub struct SummaryTranslations {
     pub summary_font_size_label: String,
     pub summary_export_dialog_title: String,
     pub summary_export_filter: String,
+    pub convert_to_traditional: String,
+    pub convert_to_simplified: String,
 }
 
 static TRANSLATIONS: Lazy<RwLock<HashMap<String, Translations>>> = Lazy::new(|| {
@@ -497,6 +501,8 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "temperature_label" => Some(trans.summary.temperature_label.clone()),
             "max_tokens_label" => Some(trans.summary.max_tokens_label.clone()),
             "summarize_button" => Some(trans.summary.summarize_button.clone()),
+            "summarize_zh" => Some(trans.summary.summarize_zh.clone()),
+            "summarize_en" => Some(trans.summary.summarize_en.clone()),
             "summarizing" => Some(trans.summary.summarizing.clone()),
             "summarize_done" => Some(trans.summary.summarize_done.clone()),
             "summarize_failed" => Some(trans.summary.summarize_failed.clone()),
@@ -509,6 +515,8 @@ fn lookup(trans: &Translations, key: &str) -> Option<String> {
             "summary_font_size_label" => Some(trans.summary.summary_font_size_label.clone()),
             "summary_export_dialog_title" => Some(trans.summary.summary_export_dialog_title.clone()),
             "summary_export_filter" => Some(trans.summary.summary_export_filter.clone()),
+            "convert_to_traditional" => Some(trans.summary.convert_to_traditional.clone()),
+            "convert_to_simplified" => Some(trans.summary.convert_to_simplified.clone()),
             _ => None,
         },
         _ => None,

@@ -1437,14 +1437,45 @@ impl eframe::App for App {
                     self.summary_settings.max_tokens = max_tokens;
                     self.save_settings();
                 }
-                if ui.add_enabled(has_text && !self.summarizing, egui::Button::new(i18n::t("summary.summarize_button")))
+                if ui.add_enabled(has_text && !self.summarizing, egui::Button::new(i18n::t("summary.summarize_zh")))
                     .clicked()
                 {
                     let transcript = self.transcript_text();
                     if transcript.trim().is_empty() {
                         self.status = format!("{}：逐字稿為空", i18n::t("summary.summarize_failed"));
                     } else {
-                        let settings = self.summary_settings.clone();
+                        let mut settings = self.summary_settings.clone();
+                        settings.language = "zh".to_string();
+                        settings.system_prompt = ai_summary::DEFAULT_SYSTEM_PROMPT.to_string();
+                        settings.user_prompt_template = ai_summary::DEFAULT_USER_PROMPT_TEMPLATE.to_string();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.summary_rx = Some(rx);
+                        self.summarizing = true;
+                        thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .unwrap();
+                            let client = ai_summary::SummaryClient::new(settings);
+                            let res = match client {
+                                Ok(c) => rt.block_on(c.summarize(&transcript)).map(|r| r.content).map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = tx.send(res);
+                        });
+                    }
+                }
+                if ui.add_enabled(has_text && !self.summarizing, egui::Button::new(i18n::t("summary.summarize_en")))
+                    .clicked()
+                {
+                    let transcript = self.transcript_text();
+                    if transcript.trim().is_empty() {
+                        self.status = format!("{}：逐字稿為空", i18n::t("summary.summarize_failed"));
+                    } else {
+                        let mut settings = self.summary_settings.clone();
+                        settings.language = "en".to_string();
+                        settings.system_prompt = ai_summary::DEFAULT_SYSTEM_PROMPT_EN.to_string();
+                        settings.user_prompt_template = ai_summary::DEFAULT_USER_PROMPT_TEMPLATE_EN.to_string();
                         let (tx, rx) = std::sync::mpsc::channel();
                         self.summary_rx = Some(rx);
                         self.summarizing = true;
@@ -1894,6 +1925,20 @@ impl eframe::App for App {
                             // Export MD
                             if ui.button(i18n::t("summary.export_summary")).clicked() {
                                 self.summary_export_dialog_open = true;
+                            }
+
+                            ui.separator();
+
+                            // 簡繁轉換
+                            if ui.button(i18n::t("summary.convert_to_traditional")).clicked() {
+                                if let Some(s) = self.summary_result.as_mut() {
+                                    *s = fonts::convert_chinese(s, true);
+                                }
+                            }
+                            if ui.button(i18n::t("summary.convert_to_simplified")).clicked() {
+                                if let Some(s) = self.summary_result.as_mut() {
+                                    *s = fonts::convert_chinese(s, false);
+                                }
                             }
 
                             ui.separator();
