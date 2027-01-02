@@ -622,6 +622,82 @@ pub fn clean_text_for_tts(text: &str) -> String {
     cleaned.trim().to_string()
 }
 
+/// 清理 Markdown 語法符號，讓摘要以純文字方式顯示，避免 #、|、* 等符號雜亂
+pub fn clean_markdown_for_display(text: &str) -> String {
+    let mut cleaned = text.to_string();
+
+    // 移除程式碼塊標記 ``` 或 ~~~
+    cleaned = regex::Regex::new(r"(?m)^\s*{3,}[`~].*$")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除標題標記 #, ##, ###...
+    cleaned = regex::Regex::new(r"(?m)^\s*#{1,6}\s+")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除區塊引用 >
+    cleaned = regex::Regex::new(r"(?m)^\s*>\s+")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除強調標記 **, *, __, _
+    cleaned = cleaned.replace("**", "");
+    cleaned = cleaned.replace("*", "");
+    cleaned = cleaned.replace("__", "");
+    cleaned = cleaned.replace("_", "");
+
+    // 移除表格分隔線 |---|---|
+    cleaned = regex::Regex::new(r"(?m)^\s*\|?\s*:?-{3,}:?\s*(\|:?-{3,}:?\s*)+\|?\s*$")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除表格欄位分隔 |
+    cleaned = cleaned.replace("|", "");
+
+    // 移除連結標記 [text](url) -> text
+    cleaned = regex::Regex::new(r"\[([^\]]*)\]\([^)]*\)")
+        .unwrap()
+        .replace_all(&cleaned, "$1")
+        .to_string();
+
+    // 移除 HTML 標籤 <...>
+    cleaned = regex::Regex::new(r"<[^>]*>")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除列表標記 -, *, + 開頭
+    cleaned = regex::Regex::new(r"(?m)^\s*[-*+]\s+")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 移除有序列表 1. 2. 開頭
+    cleaned = regex::Regex::new(r"(?m)^\s*\d+\.\s+")
+        .unwrap()
+        .replace_all(&cleaned, "")
+        .to_string();
+
+    // 合併多餘空白行，保留段落間隔
+    cleaned = regex::Regex::new(r"\n\s*\n")
+        .unwrap()
+        .replace_all(&cleaned, "\n\n")
+        .to_string();
+
+    // 合併行內多餘空白
+    cleaned = regex::Regex::new(r"[ \t]+")
+        .unwrap()
+        .replace_all(&cleaned, " ")
+        .to_string();
+
+    cleaned.trim_end().to_string()
+}
+
 /// 將文字分段，每段不超過 max_chars 字元，盡量在句號處斷開
 pub fn split_text_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
     if text.chars().count() <= max_chars {
@@ -967,8 +1043,18 @@ impl eframe::App for App {
                 state.last_completed = completed;
                 state.current += 1;
                 if state.current < state.sentences.len() {
-                    // 摘要朗讀不需要高亮和滾動主逐字稿區域
-                    self.tts.speak("", self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
+                    let (a, b) = state.sentences[state.current];
+                    // 唸之前先清洗 MD 符號，避免朗讀到 #、|、* 等雜訊
+                    let full = self.summary_result.as_deref().unwrap_or("");
+                    if let Some(s) = slice_chars(full, a, b) {
+                        let clean = clean_markdown_for_display(&s);
+                        if !clean.trim().is_empty() {
+                            self.tts.speak(&clean, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
+                        } else {
+                            // 這段清洗後為空，跳過
+                            state.current += 1;
+                        }
+                    }
                 } else {
                     self.summary_reading = None;
                     self.summary_tts_playing = false;
@@ -1830,12 +1916,14 @@ impl eframe::App for App {
 
                         // Summary text (editable) - with both horizontal and vertical scroll
                         let font_id_clone = font_id.clone();
+                        // 補兩行空白避免最後一行被視窗邊緣截斷
+                        let mut display_summary = format!("{}\n\n", self.summary_result.as_ref().unwrap());
                         egui::ScrollArea::both()
                             .id_salt("summary_scroll")
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::multiline(self.summary_result.as_mut().unwrap())
+                                    egui::TextEdit::multiline(&mut display_summary)
                                         .font(font_id_clone)
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(30)
@@ -1850,7 +1938,13 @@ impl eframe::App for App {
                     });
 
                 // Update dialog open state
+                let was_dialog_open = self.summary_dialog_open;
                 self.summary_dialog_open = dialog_open;
+
+                // 對話框被使用者關閉，且已有摘要結果，更新狀態列
+                if was_dialog_open && !dialog_open && self.summary_result.is_some() {
+                    self.status = i18n::t("summary.summarize_done").to_string();
+                }
 
                 // Save window size when dialog closes
                 if let Some(inner) = resp {
@@ -1875,8 +1969,16 @@ impl eframe::App for App {
                                     .save_file()
                                 {
                                     let md_content = format!("# {}\n\n{}", i18n::t("summary.summary_title"), summary_owned);
-                                    if let Err(e) = std::fs::write(&path, md_content) {
-                                        eprintln!("匯出失敗: {}", e);
+                                    match std::fs::write(&path, md_content) {
+                                        Ok(()) => {
+                                            // 匯出成功，自動關閉匯出對話框
+                                            export_open = false;
+                                            self.status = format!("{} {}", i18n::t("summary.exported"), path.display());
+                                        }
+                                        Err(e) => {
+                                            eprintln!("匯出失敗: {}", e);
+                                            self.status = format!("{} {}", i18n::t("summary.export_failed"), e);
+                                        }
                                     }
                                 }
                             }
@@ -1892,6 +1994,16 @@ impl eframe::App for App {
                     self.summary_export_dialog_open = export_open;
                 }
             }
+        }
+
+        // 追蹤主視窗大小變化，用於下次啟動記憶
+        let screen_rect = ctx.screen_rect();
+        let w = screen_rect.width() as f32;
+        let h = screen_rect.height() as f32;
+        if self.window_width != Some(w) || self.window_height != Some(h) {
+            self.window_width = Some(w);
+            self.window_height = Some(h);
+            self.save_settings();
         }
 
         let active = self.is_recording
@@ -2665,8 +2777,23 @@ fn load_window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result {
     let title = i18n::t("app.window_title");
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1000.0, 700.0])
+        .with_inner_size([1000.0, 700.0]) // 預設大小
         .with_title(&title);
+
+    // 嘗試從設定檔讀取記憶的視窗大小
+    if let Ok(text) = std::fs::read_to_string(settings_path()) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let (Some(w), Some(h)) = (
+                v.get("window_width").and_then(|x| x.as_f64()),
+                v.get("window_height").and_then(|x| x.as_f64()),
+            ) {
+                if w > 0.0 && h > 0.0 {
+                    viewport = viewport.with_inner_size([w as f32, h as f32]);
+                }
+            }
+        }
+    }
+
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
