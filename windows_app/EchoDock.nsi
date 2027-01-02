@@ -1,12 +1,12 @@
-﻿; EchoDock 0.6.4 NSIS installer script
-; Usage: makensis EchoDock.nsi  ->  produces dist/EchoDock-0.6.4-setup.exe
+﻿; EchoDock 0.6.5 NSIS installer script
+; Usage: makensis EchoDock.nsi  ->  produces dist/EchoDock-0.6.5-setup.exe
 !define APP_NAME "EchoDock"
-!define APP_VERSION "0.6.4"
+!define APP_VERSION "0.6.5"
 !define APP_PUB "aneterw"
 !define SRC_EXE "L:\Projects\EchoDock\windows_app\target\release\EchoDock.exe"
 !define SRC_MODELS "L:\Projects\EchoDock\windows_app\target\release\models"
 !define SRC_LICENSE "L:\Projects\EchoDock\LICENSE.md"
-!define OUT_FILE "L:\Projects\EchoDock\dist\EchoDock-0.6.4-setup.exe"
+!define OUT_FILE "L:\Projects\EchoDock\dist\EchoDock-0.6.5-setup.exe"
 
 Unicode true
 !define MUI_ICON "L:\Projects\EchoDock\assets\EchoDock.ico"
