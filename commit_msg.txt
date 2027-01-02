@@ -1,0 +1,9 @@
+fix: 修復 AI 摘要對話框崩潰問題
+
+- 修復字體動態載入導致的 panic (FontFamily::Name not bound)
+- 移除摘要對話框的字體選擇器，使用固定 Monospace 字型
+- 增強錯誤處理：顯示原始 API 回應內容
+- 增加詳細除錯日誌追蹤崩潰點
+- 修復 SRT 清理功能，移除特殊符號
+- 修復 TTS 狀態衝突 (summary_reading 獨立狀態)
+- 修復編輯狀態不持久化問題

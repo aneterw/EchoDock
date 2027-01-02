@@ -358,6 +358,8 @@ struct App {
     summary_export_dialog_open: bool,
     /// 摘要朗讀狀態
     summary_tts_playing: bool,
+    /// 摘要朗讀專用狀態（不干擾主逐字稿區域的 reading/highlight）
+    summary_reading: Option<ReadingState>,
 }
 
 /// 全文朗讀狀態：逐句送進 TTS，每唸完一句就往下一句
@@ -766,6 +768,7 @@ impl App {
             selected_model_idx: None,
             summary_export_dialog_open: false,
             summary_tts_playing: false,
+            summary_reading: None,
         };
 
         // 啟動音訊 + ASR 工作者執行緒
@@ -844,10 +847,11 @@ impl eframe::App for App {
                 self.summarizing = false;
                 match res {
                     Ok(summary) => {
-                        self.summary_result = Some(summary);
+                        self.summary_result = Some(summary.clone());
                         self.summary_dialog_open = true;
                     }
                     Err(e) => {
+                        eprintln!("[DEBUG] Summary error: {}", e);
                         self.status = format!("{} {}", i18n::t("summary.summarize_failed"), e);
                     }
                 }
@@ -952,6 +956,22 @@ impl eframe::App for App {
                 } else {
                     self.reading = None;
                     self.highlight = None;
+                }
+            }
+        }
+
+        // 摘要朗讀：使用獨立的 summary_reading 狀態，不干擾主逐字稿區域
+        if let Some(state) = &mut self.summary_reading {
+            let completed = self.tts.completed_count();
+            if completed > state.last_completed {
+                state.last_completed = completed;
+                state.current += 1;
+                if state.current < state.sentences.len() {
+                    // 摘要朗讀不需要高亮和滾動主逐字稿區域
+                    self.tts.speak("", self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
+                } else {
+                    self.summary_reading = None;
+                    self.summary_tts_playing = false;
                 }
             }
         }
@@ -1235,18 +1255,33 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label(i18n::t("summary.heading"));
                 let mut provider = self.summary_settings.provider.clone();
+                let provider_display = match &provider {
+                    ai_summary::ProviderType::OpenAI => i18n::t("summary.provider_openai"),
+                    ai_summary::ProviderType::AzureOpenAI => "Azure OpenAI".to_string(),
+                    ai_summary::ProviderType::Anthropic => "Anthropic (Claude)".to_string(),
+                    ai_summary::ProviderType::Ollama => i18n::t("summary.provider_ollama"),
+                    ai_summary::ProviderType::Custom => "自定義 (OpenAI 相容)".to_string(),
+                };
                 egui::ComboBox::from_id_salt("summary_provider")
-                    .selected_text(if provider == "ollama" {
-                        i18n::t("summary.provider_ollama")
-                    } else {
-                        i18n::t("summary.provider_openai")
-                    })
+                    .selected_text(provider_display)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut provider, "ollama".to_string(), i18n::t("summary.provider_ollama"));
-                        ui.selectable_value(&mut provider, "openai_compatible".to_string(), i18n::t("summary.provider_openai"));
+                        ui.selectable_value(&mut provider, ai_summary::ProviderType::OpenAI, i18n::t("summary.provider_openai"));
+                        ui.selectable_value(&mut provider, ai_summary::ProviderType::AzureOpenAI, "Azure OpenAI");
+                        ui.selectable_value(&mut provider, ai_summary::ProviderType::Anthropic, "Anthropic (Claude)");
+                        ui.selectable_value(&mut provider, ai_summary::ProviderType::Ollama, i18n::t("summary.provider_ollama"));
+                        ui.selectable_value(&mut provider, ai_summary::ProviderType::Custom, "自定義 (OpenAI 相容)");
                     });
                 if provider != self.summary_settings.provider {
                     self.summary_settings.provider = provider;
+                    // 切換提供商時重置 base_url 為預設值
+                    let default_url = self.summary_settings.provider.default_base_url();
+                    if !default_url.is_empty() {
+                        self.summary_settings.base_url = default_url.to_string();
+                    }
+                    // 切換提供商時建議預設模型
+                    if let Some(first_model) = self.summary_settings.provider.default_models().first() {
+                        self.summary_settings.model = first_model.to_string();
+                    }
                     self.save_settings();
                 }
                 ui.label(i18n::t("summary.base_url_label"));
@@ -1328,12 +1363,16 @@ impl eframe::App for App {
                         self.summary_rx = Some(rx);
                         self.summarizing = true;
                         thread::spawn(move || {
-                            // 使用安全包裝函數，確保所有錯誤都被捕獲
-                            let res = ai_summary::summarize_text_safe(&settings, &transcript);
-                            // 確保發送結果，即使發送失敗也記錄錯誤
-                            if let Err(send_err) = tx.send(res) {
-                                eprintln!("[ERROR] Failed to send summary result: {}", send_err);
-                            }
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .unwrap();
+                            let client = ai_summary::SummaryClient::new(settings);
+                            let res = match client {
+                                Ok(c) => rt.block_on(c.summarize(&transcript)).map(|r| r.content).map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = tx.send(res);
                         });
                     }
                 }
@@ -1744,17 +1783,10 @@ impl eframe::App for App {
             if let Some(summary) = &self.summary_result {
                 let summary_owned = summary.clone();
                 let font_size = self.summary_font_size.unwrap_or(22.0).clamp(12.0, 48.0);
-                let font_family = self.summary_font_family.clone();
-                let mut font_id = egui::FontId::new(font_size, egui::FontFamily::Monospace);
-                if let Some(fam) = &font_family {
-                    font_id = egui::FontId::new(font_size, egui::FontFamily::Name(fam.as_str().into()));
-                }
-                // Build font family list for ComboBox
-                let font_families: Vec<String> = self.font_entries.iter().map(|e| e.family.clone()).collect();
-                let summary_tts_playing = self.summary_tts_playing;
+                // 使用固定的 Monospace 字型，避免動態字型載入問題
+                let font_id = egui::FontId::new(font_size, egui::FontFamily::Monospace);
 
                 let mut dialog_open = self.summary_dialog_open;
-                let mut summary_clone = summary_owned.clone();
                 let resp = egui::Window::new(i18n::t("summary.summary_title"))
                     .open(&mut dialog_open)
                     .default_size([800.0, 600.0])
@@ -1763,24 +1795,6 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         // Toolbar
                         ui.horizontal(|ui| {
-                            // Font selector
-                            ui.label(i18n::t("summary.summary_font_label"));
-                            let current_family = font_family.as_deref().unwrap_or("");
-                            egui::ComboBox::from_id_salt("summary_font_family")
-                                .selected_text(current_family)
-                                .show_ui(ui, |ui| {
-                                    for fam in &font_families {
-                                        if ui.selectable_value(&mut self.summary_font_family, Some(fam.clone()), fam).clicked() {
-                                            self.save_settings();
-                                        }
-                                    }
-                                    if ui.selectable_value(&mut self.summary_font_family, None, i18n::t("transcript.font_default")).clicked() {
-                                        self.save_settings();
-                                    }
-                                });
-
-                            ui.separator();
-
                             // Font size
                             ui.label(i18n::t("summary.summary_font_size_label"));
                             let mut fs = font_size;
@@ -1799,14 +1813,15 @@ impl eframe::App for App {
                             ui.separator();
 
                             // Speak/Stop
-                            if !summary_tts_playing {
+                            if !self.summary_tts_playing {
                                 if ui.button(i18n::t("summary.speak_summary")).clicked() {
-                                    self.start_speaking_summary(summary_owned.clone());
+                                    self.start_speaking_summary(self.summary_result.as_ref().unwrap().clone());
                                 }
                             } else {
                                 if ui.button(i18n::t("summary.stop_speak_summary")).clicked() {
                                     self.tts.stop();
                                     self.summary_tts_playing = false;
+                                    self.summary_reading = None;
                                 }
                             }
                         });
@@ -1820,7 +1835,7 @@ impl eframe::App for App {
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut summary_clone)
+                                    egui::TextEdit::multiline(self.summary_result.as_mut().unwrap())
                                         .font(font_id_clone)
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(30)
@@ -1829,7 +1844,7 @@ impl eframe::App for App {
 
                         ui.horizontal(|ui| {
                             if ui.button(i18n::t("summary.copy_summary")).clicked() {
-                                ui.ctx().copy_text(summary_owned.clone());
+                                ui.ctx().copy_text(self.summary_result.as_ref().unwrap().clone());
                             }
                         });
                     });
@@ -1957,28 +1972,35 @@ impl App {
     }
 
     fn start_speaking_summary(&mut self, summary: String) {
+        eprintln!("[DEBUG] start_speaking_summary called, summary len: {}", summary.len());
         if summary.trim().is_empty() {
+            eprintln!("[DEBUG] Summary is empty, returning");
             return;
         }
         let sentences = split_sentences(&summary)
             .into_iter()
             .filter(|(_, b)| *b > 0)
             .collect::<Vec<_>>();
+        eprintln!("[DEBUG] Split into {} sentences", sentences.len());
         if sentences.is_empty() {
+            eprintln!("[DEBUG] No sentences, returning");
             return;
         }
         let (a, b) = sentences[0];
+        eprintln!("[DEBUG] First sentence range: {} - {}", a, b);
         if let Some(s) = slice_chars(&summary, a, b) {
-            self.reading = Some(ReadingState {
+            eprintln!("[DEBUG] First sentence text: '{}'", s);
+            self.summary_reading = Some(ReadingState {
                 sentences,
                 current: 0,
                 last_completed: self.tts.completed_count(),
             });
-            self.highlight = Some((a, b));
-            self.scroll_to_char = Some(a);
-            self.playback_word = None;
             self.summary_tts_playing = true;
+            eprintln!("[DEBUG] About to call tts.speak");
             self.tts.speak(&s, self.voice_choice.as_deref(), self.tts_rate_percent.unwrap_or(0));
+            eprintln!("[DEBUG] tts.speak returned");
+        } else {
+            eprintln!("[DEBUG] slice_chars returned None");
         }
     }
 
